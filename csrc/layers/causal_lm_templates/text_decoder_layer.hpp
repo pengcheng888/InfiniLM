@@ -41,8 +41,16 @@ public:
                                                                infinicore::Tensor &residual) {
         input_layernorm_->forward_inplace(hidden_states, residual);
         hidden_states = self_attn_->forward(positions, hidden_states);
-        post_attention_layernorm_->forward_inplace(hidden_states, residual);
-        hidden_states = mlp_->forward(hidden_states);
+
+        //
+        const bool skip_ffn = true;
+        if (skip_ffn) {
+            ;
+        } else {
+            post_attention_layernorm_->forward_inplace(hidden_states, residual);
+            hidden_states = mlp_->forward(hidden_states);
+        }
+
         return std::make_tuple(hidden_states, residual);
     }
 
