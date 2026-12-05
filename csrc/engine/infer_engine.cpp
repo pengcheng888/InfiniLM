@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <future>
 #include <mutex>
+#include <pybind11/pybind11.h>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -318,6 +319,7 @@ void InferEngine::compile() {
         worker->compile();
     }
     // Wait for all workers
+    pybind11::gil_scoped_release gil_release;
     for (auto &worker : workers_) {
         worker->wait();
     }

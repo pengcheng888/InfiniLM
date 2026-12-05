@@ -2,6 +2,7 @@
 #include "../models/model_factory.hpp"
 #include "infinicore/ops.hpp"
 #include "infinicore/ops/distributed/send_recv.hpp"
+#include <pybind11/pybind11.h>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 
@@ -259,6 +260,7 @@ void RankWorker::close() {
     cv_.notify_all();
 
     if (thread_.joinable()) {
+        pybind11::gil_scoped_release gil_release;
         thread_.join();
     }
 }
