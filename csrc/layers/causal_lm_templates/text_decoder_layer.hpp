@@ -6,10 +6,26 @@
 #include "infinicore/nn/rmsnorm.hpp"
 #include "infinicore/ops.hpp"
 #include "infinicore/tensor.hpp"
+#include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <tuple>
 #include <type_traits>
 namespace infinilm::layers::causal_lm_templates {
+
+namespace {
+
+bool parse_env_flag(const char *name, bool default_value) {
+    const char *raw_value = std::getenv(name);
+    if (raw_value == nullptr) {
+        return default_value;
+    }
+
+    const std::string_view value(raw_value);
+    return value == "1" || value == "true" || value == "TRUE" || value == "True";
+}
+
+} // namespace
 
 /**
  * @brief Generic Text decoder layer (transformer block) class.
@@ -23,7 +39,9 @@ public:
     TextDecoderLayer(std::shared_ptr<infinilm::config::ModelConfig> model_config,
                      size_t layer_idx,
                      const infinicore::Device &device)
-        : layer_idx_(layer_idx) {
+        : layer_idx_(layer_idx),
+          use_attn_(parse_env_flag("INFINILM_USE_ATTN", true)),
+          use_mlp_(parse_env_flag("INFINILM_USE_MLP", true)) {
 
         const auto &dtype{model_config->get_dtype()};
         size_t hidden_size = model_config->get<size_t>("hidden_size");
@@ -39,14 +57,12 @@ public:
     std::tuple<infinicore::Tensor, infinicore::Tensor> forward(const infinicore::Tensor &positions,
                                                                infinicore::Tensor &hidden_states,
                                                                infinicore::Tensor &residual) {
-        input_layernorm_->forward_inplace(hidden_states, residual);
-        hidden_states = self_attn_->forward(positions, hidden_states);
+        if (use_attn_) {
+            input_layernorm_->forward_inplace(hidden_states, residual);
+            hidden_states = self_attn_->forward(positions, hidden_states);
+        }
 
-        //
-        const bool skip_ffn = true;
-        if (skip_ffn) {
-            ;
-        } else {
+        if (use_mlp_) {
             post_attention_layernorm_->forward_inplace(hidden_states, residual);
             hidden_states = mlp_->forward(hidden_states);
         }
@@ -79,6 +95,9 @@ protected:
     size_t layer_idx_;
 
 private:
+    bool use_attn_;
+    bool use_mlp_;
+
     std::shared_ptr<MLP> register_mlp(std::shared_ptr<infinilm::config::ModelConfig> model_config,
                                       size_t layer_idx,
                                       const infinicore::Device &device) {
