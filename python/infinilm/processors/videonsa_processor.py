@@ -503,6 +503,7 @@ class VideoNSAProcessor(InfinilmProcessor):
             "cu_seqlens": infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
             "block_tables": infinicore.from_list(block_tables, dtype=infinicore.int32),
             "slot_mapping": infinicore.from_list(slot_mapping, dtype=infinicore.int64),
+            "prefill_no_prefix": scheduler_output.prefill_no_prefix,
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,

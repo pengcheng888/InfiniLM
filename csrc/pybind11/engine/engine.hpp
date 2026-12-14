@@ -167,6 +167,7 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<std::vector<size_t>> visual_token_ranges,
                          std::optional<infinicore::Tensor> target_hidden_states,
                          bool sample_all_positions,
+                         bool prefill_no_prefix,
                          py::kwargs kwargs) {
                 InferEngine::Input input{
                     std::move(input_ids),
@@ -193,6 +194,7 @@ inline void bind_infer_engine(py::module &m) {
                 input.temperature = 1.0f;
                 input.top_p = 1.0f;
                 input.top_k = 1;
+                input.prefill_no_prefix = prefill_no_prefix;
 
                 // Allowed keyword arguments
                 static const std::unordered_set<std::string> allowed_kwargs = {
@@ -240,7 +242,8 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("image_req_ids") = std::nullopt,
             py::arg("visual_token_ranges") = std::nullopt,
             py::arg("target_hidden_states") = std::nullopt,
-            py::arg("sample_all_positions") = false)
+            py::arg("sample_all_positions") = false,
+            py::arg("prefill_no_prefix") = false)
         .def_readwrite("input_ids", &InferEngine::Input::input_ids)
         .def_readwrite("position_ids", &InferEngine::Input::position_ids)
         .def_readwrite("past_sequence_lengths", &InferEngine::Input::past_sequence_lengths)
@@ -259,6 +262,7 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
+        .def_readwrite("prefill_no_prefix", &InferEngine::Input::prefill_no_prefix)
         .def_readwrite("skip_sampling", &InferEngine::Input::skip_sampling)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
         .def_readwrite("top_k", &InferEngine::Input::top_k)

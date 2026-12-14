@@ -36,6 +36,11 @@ class StaticSchedulerOutput:
         self.prefix_hit_len = prefix_hit_len
         self.kv_connector_metadata = None
 
+    @property
+    def prefill_no_prefix(self) -> bool:
+        """True when a prefill step reuses no cached prefix tokens."""
+        return self.is_prefill and self.prefix_hit_len == 0
+
 
 class StaticScheduler:
     """Request scheduler for Static KV Cache with batch_size=1.

@@ -226,6 +226,10 @@ InferEngine::Input::to_model_input(infinicore::Device device) const {
                                 != total_sequence_lengths.value()->numel();
     const size_t max_query_length = is_prefill ? max_length_from_offsets(input_offsets, "input_offsets") : 0;
     const size_t max_sequence_length = is_prefill ? max_length_from_offsets(cu_seqlens, "cu_seqlens") : 0;
+    // prefill_no_prefix is provided explicitly by the scheduler/processor
+    // layer. Guard it with is_prefill so a mis-set flag can never route a
+    // decode step into the no-prefix fast path.
+    const bool prefill_no_prefix = is_prefill && this->prefill_no_prefix;
 
     // MACA maps a registered user pointer to only one node. Serialize H2D
     // copies so TP ranks never access the same host registration concurrently.
@@ -269,7 +273,8 @@ InferEngine::Input::to_model_input(infinicore::Device device) const {
         input.block_tables,
         input.slot_mapping,
         max_query_length,
-        max_sequence_length};
+        max_sequence_length,
+        prefill_no_prefix};
 
     infinilm::global_state::get_forward_context().mamba_metadata = {
         input.input_offsets,

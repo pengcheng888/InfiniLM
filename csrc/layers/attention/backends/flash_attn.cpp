@@ -77,18 +77,32 @@ infinicore::Tensor FlashAttentionImpl::forward(const AttentionLayer &layer,
         const size_t max_sequence_length = attn_metadata.max_sequence_length > 0
                                              ? attn_metadata.max_sequence_length
                                              : max_position_embeddings_;
-        infinicore::op::mha_varlen_(
-            attn_output,
-            query,
-            k_total,
-            v_total,
-            input_offsets.value(),
-            cu_seqlens.value(),
-            block_tables.value(),
-            max_query_length,
-            max_sequence_length,
-            std::nullopt,
-            scale_);
+        if (attn_metadata.prefill_no_prefix
+            && query->device().getType() == infinicore::Device::Type::MOORE) {
+            infinicore::op::mha_varlen_mubin_(
+                attn_output,
+                query,
+                key,
+                value,
+                input_offsets.value(),
+                input_offsets.value(),
+                max_query_length,
+                max_query_length,
+                scale_);
+        } else {
+            infinicore::op::mha_varlen_(
+                attn_output,
+                query,
+                k_total,
+                v_total,
+                input_offsets.value(),
+                cu_seqlens.value(),
+                block_tables.value(),
+                max_query_length,
+                max_sequence_length,
+                std::nullopt,
+                scale_);
+        }
     } else {
         // FA2 decode path: flash::mha_fwd_kvcache
         // In paged-attn mode, seq_len = actual batch_size (one query token per sequence).

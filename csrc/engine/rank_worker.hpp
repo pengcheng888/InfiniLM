@@ -72,6 +72,10 @@ public:
         std::optional<infinicore::Tensor> target_hidden_states;
         /// Sample logits at every packed input position instead of one token per request.
         bool sample_all_positions{false};
+        /// True when this prefill batch has no cached prefix for any request.
+        /// Computed explicitly by the scheduler/processor layer so the engine
+        /// never needs to inspect past_sequence_lengths at runtime.
+        bool prefill_no_prefix{false};
         /// Skip random sampling and return one invalid token ID per request.
         bool skip_sampling{false};
 
