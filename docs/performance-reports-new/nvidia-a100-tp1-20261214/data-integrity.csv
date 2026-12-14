@@ -1,0 +1,9 @@
+mode,input_len,jsonl,expected_batches,completed_batches,sample_records,overall_summary_records,measured_repeats
+prefill-direct,512,prefill-input512-batch1-8.jsonl,8,8,240,8,30
+prefill-direct,1024,prefill-input1024-batch1-8.jsonl,8,8,240,8,30
+prefill-direct,2048,prefill-input2048-batch1-8.jsonl,8,8,240,8,30
+prefill-direct,4096,prefill-input4096-batch1-4.jsonl,4,4,120,4,30
+decode-direct,512,decode-input512-batch1-256.jsonl,256,256,30720,256,30
+decode-direct,1024,decode-input1024-batch1-256.jsonl,256,256,30720,256,30
+decode-direct,2048,decode-input2048-batch1-128.jsonl,128,128,15360,128,30
+decode-direct,4096,decode-input4096-batch1-64.jsonl,64,64,7680,64,30
