@@ -51,6 +51,18 @@ class SchedulerOutput:
         self.speculative_cache_ops = speculative_cache_ops
         self.kv_connector_metadata = None
 
+    @property
+    def prefill_no_prefix(self) -> bool:
+        """True when a prefill step has no cached prefix for any request.
+
+        Computed from the same num_local_cached_tokens values the processor
+        writes into past_kv_lengths, so the flag always stays consistent
+        with the actual model input.
+        """
+        return self.is_prefill and all(
+            req.num_local_cached_tokens == 0 for req in self.scheduled_requests
+        )
+
 
 class Scheduler:
     """Request scheduler with integrated BlockManager for KV cache management.

@@ -370,6 +370,7 @@ def direct_input_layout(
         "blocks_per_request": blocks_per_request,
         "token_count": current_len * batch_size,
         "total_tokens": total_len * batch_size,
+        "prefill_no_prefix": phase == "prefill",
     }
 
 
@@ -385,11 +386,14 @@ def build_direct_forward_inputs(layout: dict):
         "slot_mapping": infinicore.int64,
     }
     tensor_keys = set(dtypes)
-    return {
+    inputs = {
         key: infinicore.from_list(value, dtype=dtypes[key])
         for key, value in layout.items()
         if key in tensor_keys
     }
+    if layout.get("prefill_no_prefix"):
+        inputs["prefill_no_prefix"] = True
+    return inputs
 
 
 def percentile(values: list[float], fraction: float) -> float:
