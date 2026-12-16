@@ -4,6 +4,7 @@
 #include "infinicore/ops.hpp"
 #include "infinicore/ops/mha_kvcache.hpp"
 #include "infinicore/ops/mha_varlen.hpp"
+#include "infinicore/context/context.hpp"
 
 namespace infinilm::layers::attention::backends {
 
