@@ -27,5 +27,17 @@ private:
         size_t, // num_requests
         CompiledResult>
         compiled_map_decode_;
+
+    // PREFILL_GRAPH: bucketed prefill graph support
+    // Key: total_tokens bucket (power of 2: 512, 1024, 2048, ...)
+    // Value: captured graph for that token count
+    std::vector<size_t> prefill_token_buckets_;
+    std::unordered_map<
+        size_t, // total_tokens bucket
+        CompiledResult>
+        compiled_map_prefill_;
+
+    // Find the smallest bucket >= total_tokens; returns 0 if none
+    size_t find_prefill_bucket(size_t total_tokens) const;
 };
 } // namespace infinilm::engine
