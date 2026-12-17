@@ -42,7 +42,8 @@ infinicore::Tensor FlashAttentionImpl::forward(const AttentionLayer &layer,
                                                const infinicore::Tensor &key,
                                                const infinicore::Tensor &value,
                                                infinicore::Tensor &kv_cache,
-                                               const infinilm::global_state::AttentionMetadata &attn_metadata) const {
+                                               const infinilm::global_state::AttentionMetadata &attn_metadata,
+                                               bool update) const {
     auto total_sequence_lengths = attn_metadata.total_sequence_lengths;
     auto input_offsets = attn_metadata.input_offsets;
     auto block_tables = attn_metadata.block_tables;
@@ -53,7 +54,7 @@ infinicore::Tensor FlashAttentionImpl::forward(const AttentionLayer &layer,
     ASSERT(slot_mapping.has_value());
 
     // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value());
+    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), update);
 
     size_t seq_len = query->shape()[0];
     bool is_prefill = (seq_len != total_sequence_lengths.value()->shape()[0]);
@@ -128,15 +129,18 @@ std::tuple<infinicore::Tensor, infinicore::Tensor> FlashAttentionImpl::do_kv_cac
                                                                                           const infinicore::Tensor key,
                                                                                           const infinicore::Tensor value,
                                                                                           infinicore::Tensor &kv_cache,
-                                                                                          const infinicore::Tensor slot_mapping) const {
+                                                                                          const infinicore::Tensor slot_mapping,
+                                                                                          bool update) const {
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
-    infinicore::op::paged_caching_(
-        k_cache_layer->permute({0, 2, 1, 3}), // permute to BHSD for paged_caching_
-        v_cache_layer->permute({0, 2, 1, 3}),
-        key,
-        value,
-        slot_mapping);
+    if (update) {
+        infinicore::op::paged_caching_(
+            k_cache_layer->permute({0, 2, 1, 3}), // permute to BHSD for paged_caching_
+            v_cache_layer->permute({0, 2, 1, 3}),
+            key,
+            value,
+            slot_mapping);
+    }
 
     return {k_cache_layer, v_cache_layer};
 }

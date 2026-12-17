@@ -176,14 +176,20 @@ infinicore::Tensor Qwen3Attention::forward_paged_(const infinicore::Tensor &posi
         throw std::runtime_error("Unexpected position_ids shape");
     }
 
-    // 4. Only fuse text prefill without a cached prefix. KV writes stay in Attention.
-    const bool fused = device_.getType() == infinicore::Device::Type::MOORE
+    // 4. Try cache-out first. Only a successful cache write suppresses PagedCaching.
+    const bool can_fuse = device_.getType() == infinicore::Device::Type::MOORE
         && rotary_emb_->cos_sin_cache()
         && infinilm::global_state::get_forward_context().attn_metadata.prefill_no_prefix
-        && q_norm_->eps() == k_norm_->eps()
-        && infinicore::op::try_vllm_qk_rope(q_reshaped, k_reshaped, q_norm_->weight(),
-                                             k_norm_->weight(), pos_ids_for_rope,
-                                             rotary_emb_->cos_sin_cache(), q_norm_->eps());
+        && q_norm_->eps() == k_norm_->eps();
+    bool cache_written = false;
+    bool fused = false;
+    if (can_fuse) {
+        const auto &table = rotary_emb_->cos_sin_cache();
+        cache_written = attn_->try_fused_qk_rope_cache(q_reshaped, k_reshaped, v_reshaped, q_norm_->weight(),
+                                                        k_norm_->weight(), pos_ids_for_rope, table, q_norm_->eps());
+        fused = cache_written || infinicore::op::try_vllm_qk_rope(q_reshaped, k_reshaped, q_norm_->weight(),
+                                                                   k_norm_->weight(), pos_ids_for_rope, table, q_norm_->eps());
+    }
     if (!fused) {
         q_reshaped = q_norm_->forward(q_reshaped);
         k_reshaped = k_norm_->forward(k_reshaped);
@@ -192,7 +198,7 @@ infinicore::Tensor Qwen3Attention::forward_paged_(const infinicore::Tensor &posi
     }
 
     // 5. Attn Backend calculate
-    auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped);
+    auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, !cache_written);
 
     // 6. Project output
     if (enable_workspace_manager_) {

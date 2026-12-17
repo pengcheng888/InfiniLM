@@ -27,6 +27,7 @@ public:
      * @param value: Value tensor, shape `[num_tokens, num_kv_heads, head_dim]`.
      * @param kv_cache: `(k_cache, v_cache)` paged KV tensors for this layer.
      * @param attn_metadata: Attention metadata.
+     * @param update Write KV slots unless already written by the fused operator.
      * @return Attention output, shape `[1, num_tokens, num_heads * head_dim]`.
      */
     infinicore::Tensor forward(const AttentionLayer &layer,
@@ -34,13 +35,15 @@ public:
                                const infinicore::Tensor &key,
                                const infinicore::Tensor &value,
                                infinicore::Tensor &kv_cache,
-                               const infinilm::global_state::AttentionMetadata &attn_metadata) const;
+                               const infinilm::global_state::AttentionMetadata &attn_metadata,
+                               bool update = true) const;
 
     std::tuple<infinicore::Tensor, infinicore::Tensor> do_kv_cache_update(const AttentionLayer &layer,
                                                                           const infinicore::Tensor key,
                                                                           const infinicore::Tensor value,
                                                                           infinicore::Tensor &kv_cache,
-                                                                          const infinicore::Tensor slot_mapping) const;
+                                                                          const infinicore::Tensor slot_mapping,
+                                                                          bool update = true) const;
 
 private:
     size_t num_heads_;

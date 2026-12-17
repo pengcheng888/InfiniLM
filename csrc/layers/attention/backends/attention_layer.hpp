@@ -33,9 +33,16 @@ public:
                    infinicore::Tensor v_scale,
                    ::infinilm::backends::AttentionBackend attention_backend);
 
+    bool try_fused_qk_rope_cache(infinicore::Tensor &q, infinicore::Tensor &k,
+                                 const infinicore::Tensor &v, const infinicore::Tensor &qw,
+                                 const infinicore::Tensor &kw, const infinicore::Tensor &positions,
+                                 const infinicore::Tensor &cos_sin, double eps) const;
+
+    // Pass false only when cache-out already wrote this layer's KV for this call.
     infinicore::Tensor forward(infinicore::Tensor &query,
                                infinicore::Tensor &key,
-                               infinicore::Tensor &value) const;
+                               infinicore::Tensor &value,
+                               bool update = true) const;
 
     inline infinicore::Tensor get_k_scale() const { return k_scale_; }
     inline infinicore::Tensor get_v_scale() const { return v_scale_; }
