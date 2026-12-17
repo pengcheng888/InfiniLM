@@ -1,4 +1,6 @@
-# InfiniLM Prefill Graph Mode 改动说明
+# InfiniLM Prefill Graph Mode 早期实现记录
+
+> **当前默认关闭 Prefill Graph。** Moore97 预热后的推理没有显示显著性能优势。下文第 1 至 6 节保留早期设计和历史测量，当前实现、默认值及并发限制见[默认关闭 Prefill Graph 的说明](prefill-graph-default-off.md)。
 
 日期：2026-12-16
 Commit：`c81e35b`
@@ -54,7 +56,7 @@ vLLM 在相同硬件上通过 PIECEWISE CUDA Graph 获得了显著更优的 pref
 
 ### 2.2 Bucket 策略
 
-- 默认桶：512, 1024, 2048, 4096, 8192, 16384（2 的幂次）
+- 早期版本自动创建了 512、1024、2048、4096、8192 和 16384 六个桶。当前版本已取消这一默认设置。
 - 环境变量 `INFINILM_PREFILL_BUCKETS` 可自定义，如 `"512,1024,2048"`
 - `find_prefill_bucket(total_tokens)` 返回 ≥ total_tokens 的最小桶
 - 桶不匹配（total_tokens > 最大桶）→ fallback 到 eager
@@ -132,7 +134,9 @@ recording 时被正确记录为 GraphOperator，replay 时通过 `run()` 调用
 | 3 | 单一 max_batch_slots 上限 | 超过 128 请求的 prefill 走 eager | 提高上限或动态管理 |
 | 4 | 首次 graph capture 增加初始化时间 | 每个 bucket 增加 ~2 秒（MATE bootstrap） | 惰性 capture（首次使用时） |
 
-## 6. 测试结果
+## 6. 早期测试结果
+
+以下记录的是请求总时间，包含首次初始化等影响。表中的加速倍数不能用于估算预热后的持续吞吐。
 
 环境：Moore S5000 80GB，MUSA 5.2.0，Qwen3-8B bf16，TP=1，GPU 1
 
@@ -146,15 +150,8 @@ recording 时被正确记录为 GraphOperator，replay 时通过 `run()` 调用
 | 输出正确性 | ✅ | 单请求 & 多请求均验证通过 |
 | OOM fallback | ✅ | try-catch 正确降级 |
 
-## 7. 配置方式
+## 7. 当前配置
 
-```bash
-# 使用默认桶（512, 1024, 2048, 4096, 8192, 16384）
-bash run_server.sh
+默认无需配置桶。即使启用图编译，Prefill 也按普通前向执行，Decode Graph 保持独立。如果启动环境继承了旧的桶列表，可在启动服务前清空 `INFINILM_PREFILL_BUCKETS`。
 
-# 自定义桶
-INFINILM_PREFILL_BUCKETS="512,1024,2048" bash run_server.sh
-
-# 禁用 prefill graph（纯 eager）
-INFINILM_PREFILL_BUCKETS="" bash run_server.sh
-```
+完整配置规则见[当前默认行为](prefill-graph-default-off.md#默认行为)。

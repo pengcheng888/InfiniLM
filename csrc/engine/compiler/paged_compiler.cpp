@@ -3,7 +3,11 @@
 #include "../../utils.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -185,17 +189,21 @@ void PagedCompiler::compile() {
             compiled_map_decode_[b] = CompiledResult{std::move(input), std::make_tuple(graph, shared_output)};
         }
 
-        // PREFILL_GRAPH_IMPL: capture prefill graphs for common token buckets
-        // Wrapped in try-catch: OOM falls back to eager prefill gracefully
+        // Keep prefill eager by default. On Moore97, prefill graphs showed no
+        // consistent speedup and produced incorrect replies for concurrent long prompts.
+        // Only an explicit INFINILM_PREFILL_BUCKETS list enables prefill capture.
+        // Decode graphs are independent and have already been captured above.
+        compiled_map_prefill_.clear();
+        prefill_token_buckets_.clear();
+        const char *bucket_env = getenv("INFINILM_PREFILL_BUCKETS");
+        if (bucket_env == nullptr || *bucket_env == '\0') {
+            return;
+        }
+
         try {
             const auto &config = infinilm::global_state::get_infinilm_config();
             const size_t max_tokens = config.max_num_batched_tokens;
-
-            // Initialize bucket list: controlled by INFINILM_PREFILL_BUCKETS
-            // Default: powers of 2 from 512 to 16384 (6 buckets)
-            prefill_token_buckets_.clear();
-            const char *bucket_env = getenv("INFINILM_PREFILL_BUCKETS");
-            if (bucket_env != nullptr) {
+            {
                 // Parse comma-separated list
                 std::string env_str(bucket_env);
                 size_t pos = 0;
@@ -204,16 +212,11 @@ void PagedCompiler::compile() {
                     if (comma == std::string::npos) comma = env_str.size();
                     try {
                         size_t bucket = std::stoul(env_str.substr(pos, comma - pos));
-                        if (bucket > 0 && bucket <= max_tokens) {
+                        if (bucket > 1 && bucket <= max_tokens) {
                             prefill_token_buckets_.push_back(bucket);
                         }
                     } catch (...) {}
                     pos = comma + 1;
-                }
-            } else {
-                // Default: powers of 2 from 512 to 16384
-                for (size_t bucket = 512; bucket <= 16384 && bucket <= max_tokens; bucket *= 2) {
-                    prefill_token_buckets_.push_back(bucket);
                 }
             }
             std::sort(prefill_token_buckets_.begin(), prefill_token_buckets_.end());
@@ -235,14 +238,17 @@ void PagedCompiler::compile() {
                 // Unused slots are zero-length (cu_seqlens[last] repeated).
                 const auto *pgc = dynamic_cast<const cache::PagedKVCacheConfig *>(
                     model_->get_cache_config());
-                const size_t max_batch_slots = std::min<size_t>(
+                const size_t capacity = std::min<size_t>(
                     pgc ? pgc->max_batch_size() : 1, 128);
+                // A prefill has strictly more tokens than active rows. Keep
+                // seq_len != rows, including buckets <= the decode capacity.
+                const size_t max_batch_slots = std::min(capacity, total_tokens - 1);
                 const size_t meta_size = max_batch_slots + 1;
 
-                // total_sequence_lengths: [1, max_batch_slots]
+                // total_sequence_lengths: [max_batch_slots]
                 // First entry = total_tokens, rest = 0 (padding)
                 input.total_sequence_lengths = infinicore::Tensor::empty(
-                    {1, max_batch_slots}, infinicore::DataType::I32, device);
+                    {max_batch_slots}, infinicore::DataType::I32, device);
                 {
                     std::vector<int32_t> total_lens_vec(max_batch_slots, 0);
                     total_lens_vec[0] = static_cast<int32_t>(total_tokens);
@@ -252,11 +258,11 @@ void PagedCompiler::compile() {
                         max_batch_slots * sizeof(int32_t), false);
                 }
 
-                // input_offsets: [1, max_batch_slots + 1]
+                // input_offsets: [max_batch_slots + 1]
                 // [0, total_tokens, total_tokens, ..., total_tokens]
                 // First request has all tokens; rest are zero-length.
                 input.input_offsets = infinicore::Tensor::empty(
-                    {1, meta_size}, infinicore::DataType::I32, device);
+                    {meta_size}, infinicore::DataType::I32, device);
                 {
                     std::vector<int32_t> offsets_vec(meta_size,
                         static_cast<int32_t>(total_tokens));
@@ -267,10 +273,10 @@ void PagedCompiler::compile() {
                         meta_size * sizeof(int32_t), false);
                 }
 
-                // cu_seqlens: [1, max_batch_slots + 1]
+                // cu_seqlens: [max_batch_slots + 1]
                 // Same as input_offsets (single request, rest zero-length)
                 input.cu_seqlens = infinicore::Tensor::empty(
-                    {1, meta_size}, infinicore::DataType::I32, device);
+                    {meta_size}, infinicore::DataType::I32, device);
                 {
                     std::vector<int32_t> cu_vec(meta_size,
                         static_cast<int32_t>(total_tokens));
@@ -281,18 +287,11 @@ void PagedCompiler::compile() {
                         meta_size * sizeof(int32_t), false);
                 }
 
-                // MULTI_REQ_PREFILL: block_tables: [max_batch_slots, nblocks]
-                const auto *pc = dynamic_cast<const cache::PagedKVCacheConfig *>(
-                    model_->get_cache_config());
-                const size_t bs = pc ? pc->block_size() : 256;
-                const size_t nblocks =
-                    (total_tokens + bs - 1) / bs;
-                input.block_tables = block_tables_holder_->as_strided(
-                    {max_batch_slots, nblocks},
-                    {(ptrdiff_t)(block_tables_holder_->size(0) / max_batch_slots * nblocks), 1});
-                // Fallback: simple as_strided if the above doesn't work
-                // input.block_tables = block_tables_holder_->as_strided(
-                //     {max_batch_slots, nblocks}, {(ptrdiff_t)nblocks, 1});
+                // Give each bucket a dense block table with room for every active row.
+                const size_t table_width = block_tables_holder_->size(0) / capacity;
+                input.block_tables = infinicore::Tensor::empty(
+                    {max_batch_slots, table_width}, infinicore::DataType::I32, device);
+                set_minus_one_device_async(input.block_tables.value());
 
                 // slot_mapping: [total_tokens]
                 input.slot_mapping = infinicore::Tensor::empty(
@@ -352,6 +351,7 @@ void PagedCompiler::compile() {
                     std::make_tuple(graph, shared_output)};
             }
         } catch (const std::exception &e) {
+            std::fprintf(stderr, "Prefill graph initialization failed, using eager prefill: %s\n", e.what());
             // OOM or other error during prefill graph capture:
             // clear prefill graphs, fall back to eager prefill
             compiled_map_prefill_.clear();
@@ -368,6 +368,11 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         // only support decode only batch
         if (batch_size != input.input_ids.value()->size(1)) {
             // PREFILL_GRAPH_IMPL: try prefill graph replay
+            // The recorded MUBIN path reads K/V from this prompt, not the paged prefix.
+            const auto &metadata = infinilm::global_state::get_forward_context().attn_metadata;
+            if (!metadata.prefill_no_prefix) {
+                return {nullptr, nullptr};
+            }
             if (!compiled_map_prefill_.empty()
                 && input.input_ids.has_value()) {
                 const size_t total_tokens =
@@ -378,6 +383,10 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                     if (result != compiled_map_prefill_.end()) {
                         auto &graph_input = result->second.input;
 
+                        auto &table = graph_input.block_tables.value();
+                        if (batch_size > table->size(0) || block_per_req > table->size(1)) {
+                            return {nullptr, nullptr};
+                        }
                         // Copy actual data into graph input tensors.
                         // Handle shape mismatches: actual may be 1D [total_tokens]
                         // or 2D [1, total_tokens]; graph input is [1, bucket].
@@ -402,7 +411,7 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                                 dst_flat->copy_from(src_flat);
                             } else {
                                 // Narrow dst to [num_valid] and copy
-                                dst_flat->narrow({{0, 0, (ptrdiff_t)num_valid}})
+                                dst_flat->narrow({{0, 0, num_valid}})
                                     ->copy_from(src_flat);
                             }
                         };
@@ -414,127 +423,58 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                             input.position_ids.value(),
                             graph_input.position_ids.value(),
                             total_tokens);
-                        // MULTI_REQ_PREFILL: update metadata with zero-length padding.
-                        // Read actual cu_seqlens from device, build padded array
-                        // with actual values for first N+1 entries and total_tokens
-                        // for remaining entries, then write back to graph input.
-                        if (input.cu_seqlens.has_value()
-                            && graph_input.cu_seqlens.has_value()) {
-                            auto actual_cu = input.cu_seqlens.value();
-                            auto graph_cu = graph_input.cu_seqlens.value();
-                            const size_t actual_n = actual_cu->numel();
-                            const size_t graph_n = graph_cu->numel();
-
-                            if (actual_n == graph_n) {
-                                // Same size: direct copy
-                                graph_cu->copy_from(actual_cu);
-                            } else {
-                                // Different size: read actual, build padded, write back
-                                std::vector<int32_t> host_actual(actual_n);
-                                infinicore::context::memcpyD2H(
-                                    host_actual.data(),
-                                    actual_cu->data(),
-                                    actual_n * sizeof(int32_t));
-
-                                std::vector<int32_t> padded(graph_n,
-                                    static_cast<int32_t>(total_tokens));
-                                for (size_t i = 0; i < actual_n && i < graph_n; i++) {
-                                    padded[i] = host_actual[i];
-                                }
-
-                                infinicore::context::memcpyH2D(
-                                    graph_cu->data(),
-                                    padded.data(),
-                                    graph_n * sizeof(int32_t), false);
+                        // RankWorker supplies host metadata. Pad unused requests to zero length.
+                        auto pad_metadata = [](const infinicore::Tensor &src,
+                                               infinicore::Tensor &dst,
+                                               int32_t fill) {
+                            if (src->numel() > dst->numel() ||
+                                src->device().getType() != infinicore::Device::Type::CPU ||
+                                !src->is_contiguous() || src->dtype() != infinicore::DataType::I32) {
+                                return false;
                             }
+                            std::vector<int32_t> padded(dst->numel(), fill);
+                            std::memcpy(padded.data(), src->data(), src->numel() * sizeof(int32_t));
+                            infinicore::context::memcpyH2D(dst->data(), padded.data(),
+                                                          padded.size() * sizeof(int32_t), false);
+                            return true;
+                        };
+                        if (!input.cu_seqlens || !input.input_offsets || !input.total_sequence_lengths ||
+                            !pad_metadata(*input.cu_seqlens, *graph_input.cu_seqlens, total_tokens) ||
+                            !pad_metadata(*input.input_offsets, *graph_input.input_offsets, total_tokens) ||
+                            !pad_metadata(*input.total_sequence_lengths, *graph_input.total_sequence_lengths, 0)) {
+                            return {nullptr, nullptr};
                         }
-                        // input_offsets: same padding strategy as cu_seqlens
-                        if (input.input_offsets.has_value()
-                            && graph_input.input_offsets.has_value()) {
-                            auto actual_io = input.input_offsets.value();
-                            auto graph_io = graph_input.input_offsets.value();
-                            const size_t actual_n = actual_io->numel();
-                            const size_t graph_n = graph_io->numel();
-
-                            if (actual_n == graph_n) {
-                                graph_io->copy_from(actual_io);
-                            } else {
-                                std::vector<int32_t> host_actual(actual_n);
-                                infinicore::context::memcpyD2H(
-                                    host_actual.data(),
-                                    actual_io->data(),
-                                    actual_n * sizeof(int32_t));
-
-                                std::vector<int32_t> padded(graph_n,
-                                    static_cast<int32_t>(total_tokens));
-                                for (size_t i = 0; i < actual_n && i < graph_n; i++) {
-                                    padded[i] = host_actual[i];
-                                }
-
-                                infinicore::context::memcpyH2D(
-                                    graph_io->data(),
-                                    padded.data(),
-                                    graph_n * sizeof(int32_t), false);
-                            }
-                        }
-                        // total_sequence_lengths: copy first N entries, pad with 0
-                        if (input.total_sequence_lengths.has_value()
-                            && graph_input.total_sequence_lengths.has_value()) {
-                            auto actual_ts = input.total_sequence_lengths.value();
-                            auto graph_ts = graph_input.total_sequence_lengths.value();
-                            const size_t actual_n = actual_ts->numel();
-                            const size_t graph_n = graph_ts->numel();
-
-                            if (actual_n == graph_n) {
-                                graph_ts->copy_from(actual_ts);
-                            } else {
-                                std::vector<int32_t> host_actual(actual_n);
-                                infinicore::context::memcpyD2H(
-                                    host_actual.data(),
-                                    actual_ts->data(),
-                                    actual_n * sizeof(int32_t));
-
-                                std::vector<int32_t> padded(graph_n, 0);
-                                for (size_t i = 0; i < actual_n && i < graph_n; i++) {
-                                    padded[i] = host_actual[i];
-                                }
-
-                                infinicore::context::memcpyH2D(
-                                    graph_ts->data(),
-                                    padded.data(),
-                                    graph_n * sizeof(int32_t), false);
-                            }
-                        }
+                        // Padding must not overwrite any live KV slots.
+                        set_minus_one_device_async(graph_input.slot_mapping.value());
                         copy_token_tensor(
                             input.slot_mapping.value(),
                             graph_input.slot_mapping.value(),
                             total_tokens);
-                        if (input.block_tables.has_value()
-                            && graph_input.block_tables.has_value()) {
-                            graph_input.block_tables.value()->copy_from(
-                                input.block_tables.value());
+                        set_minus_one_device_async(table);
+                        table->narrow({{0, 0, batch_size}, {1, 0, block_per_req}})
+                            ->copy_from(input.block_tables.value());
+
+                        // The packed LM head emits one row per request slot, including padding.
+                        // Expose just the active rows to RankWorker's sampler.
+                        const auto &compiled = result->second.compiled;
+                        const auto &logits = std::get<1>(compiled)->logits;
+                        if (logits->ndim() != 3 || logits->size(0) != 1 ||
+                            logits->size(1) != table->size(0)) {
+                            return {nullptr, nullptr};
                         }
-
-                        // Update attention metadata for this replay
-                        auto &fc =
-                            infinilm::global_state::get_forward_context();
-                        fc.attn_metadata = {
-                            input.past_sequence_lengths,
-                            input.total_sequence_lengths,
-                            input.input_offsets,
-                            input.cu_seqlens,
-                            input.block_tables,
-                            input.slot_mapping,
-                        };
-                        fc.attn_metadata.prefill_no_prefix =
-                            input.past_sequence_lengths.has_value()
-                                ? false  // has prefix if past_length > 0
-                                : true;
-
-                        // Reset runtime state before replay
+                        // Bind only active cumulative lengths. Padding remains device-side
+                        // for consumers captured at fixed capacity (e.g. packed logits).
+                        if (input.input_offsets.value()->numel() != batch_size + 1) {
+                            return {nullptr, nullptr};
+                        }
+                        std::get<0>(compiled)->bind_host_int_array(
+                            *graph_input.input_offsets,
+                            reinterpret_cast<const int32_t *>(input.input_offsets.value()->data()),
+                            batch_size + 1);
+                        auto active = logits->narrow({{1, 0, batch_size}});
+                        auto out = std::make_shared<InfinilmModel::Output>(InfinilmModel::Output{active});
                         model_->reset_runtime_state();
-
-                        return result->second.compiled;
+                        return std::make_tuple(std::get<0>(compiled), out);
                     }
                 }
             }
@@ -616,6 +556,24 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
 size_t PagedCompiler::find_prefill_bucket(size_t total_tokens) const {
     for (size_t bucket : prefill_token_buckets_) {
         if (bucket >= total_tokens) {
+            // The smallest fitting bucket has the least padding. Opt in per
+            // service process. With no limit, preserve the original policy.
+            static const int max_padding_pct = [] {
+                const char *s = std::getenv("INFINILM_PREFILL_MAX_PADDING_PERCENT");
+                if (!s || !*s) return -1;
+                int value = -1;
+                const char *end = s + std::strlen(s);
+                const auto r = std::from_chars(s, end, value);
+                if (r.ec != std::errc{} || r.ptr != end || value < 0) {
+                    std::fprintf(stderr, "Invalid INFINILM_PREFILL_MAX_PADDING_PERCENT, ignoring limit\n");
+                    return -1;
+                }
+                return value;
+            }();
+            if (max_padding_pct >= 0 && static_cast<double>(bucket - total_tokens) * 100.0
+                    > static_cast<double>(total_tokens) * max_padding_pct) {
+                return 0;
+            }
             return bucket;
         }
     }
