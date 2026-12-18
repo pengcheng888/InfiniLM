@@ -66,6 +66,48 @@ class MooncakeConnectorScheduler:
 
         return 0, False
 
+    def publish_prompt_blocks(
+        self,
+        request: InferenceRequest,
+        block_ids: list[int],
+    ) -> None:
+        """中继：prefill 刚完成时提前发布 Prompt KV 快照。
+
+        把请求登记进 Mooncake 异步发送待办表（_reqs_need_send），块列表
+        是调度器在 prefill 完成时刻取的快照。后续流转：build_connector_meta
+        把待办编码进连接器元数据 → worker 侧 sender 向 Mooncake 注册
+        SendBlockMeta 并发起异步写 → D 侧拉取完成后回传两个事件：
+        finished_sending（P 侧，"写完成即停"封存的触发信号）与
+        finished_recving（D 侧，补算双条件之一）。
+
+        与普通 PD 的关键区别：普通 PD 在 request_finished（请求结束时）
+        才登记发送，KV 传输与解码是串行的；中继靠这里"提前发布"让
+        传输与 P 的中继解码并行——这是"慢传输下首 token 提前"收益
+        （S01 实测 TTFT ~3.1s → ~116ms）的实现基础。
+
+        调用方（Scheduler.maybe_publish_relay_prompt_kv）保证：
+        - 只传 Prompt 前缀块（ceil(N/256) 个，含尾部不完整块）；
+        - 列表是拷贝（快照），之后 decode 追加的块不影响本次传输；
+        - 幂等：relay_kv_published 标志防止二次调用。
+        """
+        params = request.kv_transfer_params
+        # 只对"生产者"请求生效（do_remote_decode=True 即 P 侧中继请求）。
+        if not params or not params.get("do_remote_decode"):
+            return
+        # transfer_id 是 P/D 两侧传输对账的键（D 的 pull 按它匹配），
+        # 缺失则无法登记，告警后放弃早期发布（回退到结束才发送）。
+        if not params.get("transfer_id"):
+            logger.warning(
+                "relay publish_prompt_blocks: missing transfer_id for %s",
+                request.request_id,
+            )
+            return
+        # 登记发送待办：list(block_ids) 是块 ID 列表的拷贝（快照语义）。
+        # 之后 P 的 decode 调 append_slot 追加/扩展 block_table 都不会
+        # 改变这次已登记的传输内容；worker 侧 sender 消费此表执行
+        # 实际的 Mooncake RDMA 异步写。
+        self._reqs_need_send[request.request_id] = (request, list(block_ids))
+
     def update_state_after_alloc(
         self,
         request: InferenceRequest,
@@ -207,6 +249,21 @@ class MooncakeConnectorScheduler:
 
         if not params.get("do_remote_decode"):
             return False, None
+
+        if params.get("relay_kv_published"):
+            # 中继：Prompt 块已在 prefill 后提前发布（publish_prompt_blocks
+            # 已登记 _reqs_need_send）。请求走到 request_finished 时传输
+            # 大概率仍在途——块的所有权归传输，必须返回 delay_free=True
+            # 走延迟释放路径（进 pending_free_blocks，等 finished_sending
+            # 事件到来由 update_from_output 释放；写完成即封存的请求因
+            # finished_sending 已消费，由调度器的 complete_requests 立即
+            # 释放）。同时绝不重新登记：快照之后 P 解码追加/扩展的块
+            # 不属于 Prompt 传输范围，不应发给 D。
+            # Relay: prompt blocks were published right after prefill; the
+            # in-flight transfer owns them until finished_sending. Free via
+            # the delayed path and never re-register: decode blocks appended
+            # after the snapshot are not part of the prompt transfer.
+            return len(block_ids) > 0, None
 
         # Producer-side error and normal handling.
         assert not self.is_kv_consumer

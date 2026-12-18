@@ -18,6 +18,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from infinilm.base_config import BaseConfig
 from infinilm.config import KVTransferConfig
 from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
+from infinilm.llm.relay import (
+    RELAY_DEFAULT_LIMIT_HEADER,
+    RELAY_PROTOCOL_VERSION,
+    HandoffConflict,
+    get_pd_relay_config,
+    register_handoff,
+)
 from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.timing.timestamps import RequestTiming
 
@@ -209,6 +216,8 @@ class InferenceServer:
         self.kv_transfer_config = kv_transfer_config
         self.enable_prefix_caching = enable_prefix_caching
         self.pre_transpose = pre_transpose
+        # PD dynamic relay configuration; invalid combinations fail startup.
+        self.pd_relay_config = get_pd_relay_config()
 
         self.engine: AsyncLLMEngine = None
 
@@ -337,6 +346,17 @@ class InferenceServer:
                 and not self.engine.is_healthy()
             ):
                 return JSONResponse(content={"status": "unhealthy"}, status_code=503)
+            if (
+                self.pd_relay_config.enable
+                and self.kv_transfer_config is not None
+                and self.kv_transfer_config.kv_role == "kv_consumer"
+                and type(self.max_tokens) is int
+                and self.max_tokens > 0
+            ):
+                return JSONResponse(
+                    content={"status": "healthy"},
+                    headers={RELAY_DEFAULT_LIMIT_HEADER: str(self.max_tokens)},
+                )
             return {"status": "healthy"}
 
         def _models_payload():
@@ -360,6 +380,37 @@ class InferenceServer:
         @app.get("/models")
         async def list_models_legacy():
             return _models_payload()
+
+        if (
+            self.pd_relay_config.enable
+            and self.kv_transfer_config is not None
+            and self.kv_transfer_config.kv_role == "kv_consumer"
+        ):
+            @app.post("/internal/pd/relay/handoff")
+            async def pd_relay_handoff(request: Request):
+                """Proxy-facing: receive the producer's handoff (K output IDs)."""
+                try:
+                    data = await request.json()
+                except Exception as e:
+                    return JSONResponse(
+                        content={"error": f"Invalid JSON: {e}"}, status_code=400
+                    )
+                if not isinstance(data, dict):
+                    return JSONResponse(content={"error": "expected object"}, status_code=400)
+                try:
+                    status = register_handoff(data)
+                except ValueError as e:
+                    return JSONResponse(content={"error": str(e)}, status_code=400)
+                except HandoffConflict as e:
+                    return JSONResponse(content={"error": str(e)}, status_code=409)
+                logger.info(
+                    "relay handoff registered: request=%s k=%s reason=%s terminal=%s",
+                    data.get("request_id"),
+                    data.get("k"),
+                    data.get("reason"),
+                    data.get("terminal"),
+                )
+                return {"status": status}
 
     def _normalize_messages(self, messages: list) -> list:
         """Normalize messages to handle multimodal content (list format).
@@ -455,9 +506,8 @@ class InferenceServer:
             return default
 
         # Accept common alias
-        max_tokens = pick("max_tokens", self.max_tokens)
+        max_tokens = pick("max_tokens", None)
         if max_tokens is None:
-            # Some clients use max_new_tokens
             max_tokens = pick("max_new_tokens", self.max_tokens)
 
         stop = pick("stop", None)
@@ -483,6 +533,20 @@ class InferenceServer:
         """Handle streaming chat request."""
         req = None
         _abort_reason = FinishReason.CANCELED
+        # ── PD 中继（P 侧）────────────────────────────────────────────
+        # 判定本请求是否为中继"生产者"请求：enable 开 + do_remote_decode
+        # + pd_relay 三条件（与代理/调度器的判定口径一致）。
+        # 生产者请求的 SSE 需要额外携带交接协议字段（下方两处：
+        # relay_token_id/relay_seq 与 relay_handoff），供代理：
+        #   ① 收集已流送给用户的 token ID，交接后与 ID 列表对账；
+        #   ② 在 P 流结束时构造交接载荷 POST 给 D 的交接端点。
+        _kv_params = data.get("kv_transfer_params") or {}
+        _relay_p = (
+            self.pd_relay_config.enable
+            and _kv_params.get("do_remote_decode")
+            and _kv_params.get("pd_relay")
+        )
+        # Index into generated_token_ids, even when UTF-8 spans SSE frames.
 
         try:
             messages = data.get("messages", [])
@@ -539,26 +603,58 @@ class InferenceServer:
                 response_chunks = []
                 if not is_eos_token and token_output.token_text:
                     # Send token
-                    chunk = json.dumps(
-                        chunk_json(
-                            request_id,
-                            content=token_output.token_text,
-                            model=self.model_id,
-                        ),
-                        ensure_ascii=False,
+                    chunk_obj = chunk_json(
+                        request_id,
+                        content=token_output.token_text,
+                        model=self.model_id,
                     )
+                    if _relay_p:
+                        # 中继专用：正文帧附带 token ID 与递增序号。代理转发
+                        # 前会剥离 relay_* 前缀字段，这些信息只在代理内部
+                        # 使用（token 收集与交接对账）。
+                        chunk_obj["relay_token_id"] = token_output.token_id
+                        chunk_obj["relay_seq"] = token_output.relay_index
+                    chunk = json.dumps(chunk_obj, ensure_ascii=False)
                     response_chunks.append(f"data: {chunk}\n\n")
 
                 if token_output.finished:
                     finish_reason = self._convert_finish_reason(
                         token_output.finish_reason
                     )
-                    chunk = json.dumps(
-                        chunk_json(
-                            request_id, finish_reason=finish_reason, model=self.model_id
-                        ),
-                        ensure_ascii=False,
+                    chunk_obj = chunk_json(
+                        request_id, finish_reason=finish_reason, model=self.model_id
                     )
+                    if _relay_p:
+                        # 中继专用：终帧携带内部交接事件——代理读取后 POST
+                        # 给 D 的 /internal/pd/relay/handoff（不转发给用户；
+                        # 用户侧代理同样会剥离 relay_* 字段）。
+                        # 内容 = P 冻结的全部已提交输出 ID + 停止原因：
+                        # - k / token_ids：P 已生成的完整输出列表（含 T1），
+                        #   D 侧补算时逐个导入；
+                        # - reason：优先取中继停止原因（write_done 写完成即停
+                        #   / yield_prefill 机会式让出），否则退回请求级
+                        #   finish_reason（eos/length 等自然结束）；
+                        # prompt_len 供 D 对比请求本身的 Prompt 长度。
+                        # - version：交接协议版本，三端必须一致。
+                        # 代理标注 terminal，D 按本请求的有效预算复核。
+                        # Internal handoff event for the proxy: the full
+                        # committed ID list plus the stop reason.
+                        _reason = req.relay_stop_reason or (
+                            req.finish_reason.value
+                            if req.finish_reason is not None
+                            else "unknown"
+                        )
+                        chunk_obj["relay_handoff"] = {
+                            "version": RELAY_PROTOCOL_VERSION,
+                            "request_id": request_id,
+                            "prompt_len": req.get_prompt_length(),
+                            "k": req.get_num_generated_tokens(),
+                            "token_ids": list(req.generated_token_ids),
+                            "decoded_tokens": req._token_decode_offset,
+                            "pending_text": req.generated_text[req._text_output_offset:],
+                            "reason": _reason,
+                        }
+                    chunk = json.dumps(chunk_obj, ensure_ascii=False)
                     response_chunks.append(f"data: {chunk}\n\n")
 
                 # Timing is independent of whether this token produces an SSE

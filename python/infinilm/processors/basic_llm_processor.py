@@ -205,16 +205,26 @@ class BasicLLMProcessor(InfinilmProcessor):
 
         for req in scheduler_output.scheduled_requests:
             num_cached = req.num_local_cached_tokens
-            if scheduler_output.is_prefill:
-                # Prefill phase
-                req_tokens = req.get_input_tokens()
-                tokens_to_compute = req_tokens[num_cached:]
-                tokens.extend(tokens_to_compute)
+            if getattr(scheduler_output, "is_extend", False) or (
+                scheduler_output.is_prefill
+            ):
+                # Prefill-shaped varlen phases share everything except the
+                # token source. Relay extend feeds the K handoff token IDs
+                # at positions N..N+K-1 right after the full prompt; ordinary
+                # prefill computes the uncached prompt suffix. Offsets,
+                # slots, and positions are shared below.
+                if getattr(scheduler_output, "is_extend", False):
+                    tokens_to_compute = list(req.relay_extend_ids or [])
+                    seq_len = req.get_prompt_length() + len(tokens_to_compute)
+                else:
+                    req_tokens = req.get_input_tokens()
+                    tokens_to_compute = req_tokens[num_cached:]
+                    seq_len = len(req_tokens)
 
-                compute_len = len(tokens_to_compute)
-                seq_len = len(req_tokens)
+                tokens.extend(tokens_to_compute)
                 seq_lens.append(seq_len)
 
+                compute_len = len(tokens_to_compute)
                 current_offset += compute_len
                 seq_offsets.append(current_offset)
 

@@ -135,6 +135,15 @@ class MooncakeConnector(KVConnectorBase):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta()
 
+    def publish_prompt_blocks(
+        self,
+        request: InferenceRequest,
+        block_ids: list[int],
+    ) -> None:
+        """Relay: forward the early prompt-KV publication to the scheduler side."""
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.publish_prompt_blocks(request, block_ids)
+
     def request_finished(
         self,
         request: InferenceRequest,
@@ -159,10 +168,16 @@ class MooncakeConnector(KVConnectorBase):
     def get_finished(
         self,
         finished_req_ids: set[str],  # noqa: ARG002
-    ) -> tuple[set[str] | None, set[str] | None]:
-        """Return finished receive and send request id sets, if any."""
+    ) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
+        """Return completed sends, failed receives and completed receives."""
         assert self.connector_worker is not None
         return self.connector_worker.get_finished()
+
+    @property
+    def last_failed_sending(self) -> set[str]:
+        """Send failures from the same snapshot as the last get_finished()."""
+        assert self.connector_worker is not None
+        return self.connector_worker.last_failed_sending
 
     def get_kv_connector_stats(self):
         """Return and clear timing events produced by the worker loops."""

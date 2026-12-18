@@ -32,6 +32,7 @@ class KVConnectorOutput:
 
     # consumer failed to recv
     failed_recving: set[str] | None = None
+    failed_sending: set[str] | None = None
 
     # IDs of externally computed KV blocks that failed to load.
     # Requests referencing these blocks should be rescheduled to recompute them
@@ -339,7 +340,9 @@ class ModelRunner:
             return False
 
         return all(
-            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_decode")
+            req.kv_transfer_params
+            and req.kv_transfer_params.get("do_remote_decode")
+            and not req.kv_transfer_params.get("pd_relay")
             for req in scheduler_output.scheduled_requests
         )
 
@@ -384,6 +387,9 @@ class ModelRunner:
                         output.failed_recving,
                         output.finished_recving,
                     ) = self.kv_connector.get_finished("finished_req_ids")
+                    output.failed_sending = getattr(
+                        self.kv_connector, "last_failed_sending", None
+                    )
                 finally:
                     if get_finished_started_at_ns is not None:
                         output.kv_connector_get_finished_completed_at_ns = (

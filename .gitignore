@@ -40,3 +40,5 @@ __pycache__/
 /analysis_reports_nvidia/
 timing_backup_20261126_055823/
 timing_backup_reverse_20261126_062121/
+cross_machine/moore_metax_opportunistic_20261218/
+metax_metax/pd_relay_fix_20261218/

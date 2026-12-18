@@ -171,6 +171,13 @@ class LLMEngine:
         runner_output = self.model_runner.execute_model(scheduler_output)
         sampled_token_ids = runner_output.sampled_token_ids
         self.scheduler.update_from_output(runner_output)
+        if scheduler_output.is_prefill:
+            _relay_publish = getattr(
+                self.scheduler, "maybe_publish_relay_prompt_kv", None
+            )
+            if _relay_publish is not None:
+                for request in scheduler_output.scheduled_requests:
+                    _relay_publish(request)
         if self.timing_recorder.enabled:
             for timing_event in self.scheduler.pop_timing_events():
                 self.timing_recorder.record_event(timing_event["event"], timing_event)
@@ -253,12 +260,25 @@ class LLMEngine:
             forward_timing,
             phase,
         )
+        # Relay seals emitted by the scheduler (requests stopped outside a
+        # batch) join the same ordered submission channel as content so the
+        # finish frame can never overtake still-queued tokens (review P1-2).
+        _drain_relay_seal = getattr(
+            self.scheduler, "drain_relay_seal_pending", None
+        )
+        if _drain_relay_seal is not None:
+            pending.extend(_drain_relay_seal())
 
         # Return False (no immediate work) only when no requests were scheduled
         # and no KV transfers completed in this step.
         if not scheduler_output.scheduled_requests:
+            # Hand a sealed prefix to the proxy before starting the queued
+            # prefill. Do not sleep on an idle step with a pending seal.
+            if pending:
+                return True, pending
             if not runner_output.kv_connector_output or (
                 not getattr(runner_output.kv_connector_output, "finished_sending", None)
+                and not getattr(runner_output.kv_connector_output, "failed_sending", None)
                 and not getattr(
                     runner_output.kv_connector_output, "finished_recving", None
                 )
@@ -355,6 +375,17 @@ class LLMEngine:
                     req._token_decode_offset = len(req.generated_token_ids)
 
                 is_finished = self._check_request_finished(req, token_id)
+                params = req.kv_transfer_params or {}
+                relay_p = params.get("pd_relay") and params.get("do_remote_decode")
+                if relay_p and req.relay_write_failed:
+                    req.finish_reason = FinishReason.ERROR
+                    req.relay_stop_reason = "error"
+                    is_finished = True
+                elif not is_finished and req.relay_write_done:
+                    # Commit this in-flight token exactly once.
+                    req.finish_reason = FinishReason.LENGTH
+                    req.relay_stop_reason = "write_done"
+                    is_finished = True
 
                 # vLLM-style replacement character handling is primarily relevant for streaming.
                 # For offline generation (no output queue), keep the fast incremental path.
@@ -366,10 +397,25 @@ class LLMEngine:
                     if holds_back and not is_finished:
                         token_text = ""
                     else:
-                        if is_finished and req.finish_reason in (
-                            FinishReason.EOS_TOKEN,
-                            FinishReason.LENGTH,
-                            FinishReason.STOP_STRING,
+                        if params.get("transfer_id"):
+                            # LENGTH emits real tokens on PD. A producer stopping
+                            # before the user's limit leaves a stop prefix for D.
+                            final = is_finished and (
+                                not relay_p
+                                or req.finish_reason != FinishReason.LENGTH
+                                or req.get_num_generated_tokens() >= (
+                                    params.get("relay_user_limit") or float("inf")
+                                )
+                            )
+                            token_text = req.take_pd_text(final)
+                        elif (
+                            is_finished
+                            and req.finish_reason
+                            in (
+                                FinishReason.EOS_TOKEN,
+                                FinishReason.LENGTH,
+                                FinishReason.STOP_STRING,
+                            )
                         ):
                             token_text = ""
                         else:
@@ -387,6 +433,7 @@ class LLMEngine:
                         finished=is_finished,
                         finish_reason=req.finish_reason if is_finished else None,
                         generated_text=req.generated_text,
+                        relay_index=req.get_num_generated_tokens() - 1 if relay_p else None,
                     )
                     output.timing = self._make_token_timing(
                         req,
@@ -441,7 +488,9 @@ class LLMEngine:
     def _check_request_finished(self, req: InferenceRequest, token_id: int) -> bool:
         """Check if request generation is finished."""
         max_tokens = req.sampling_params.max_tokens
-        if max_tokens and req.get_num_generated_tokens() >= max_tokens:
+        at_limit = max_tokens and req.get_num_generated_tokens() >= max_tokens
+        # A natural stop at the producer cap must not restart on the consumer.
+        if at_limit and not (req.kv_transfer_params or {}).get("transfer_id"):
             req.finish_reason = FinishReason.LENGTH
             return True
 
@@ -462,6 +511,9 @@ class LLMEngine:
                     req.finish_reason = FinishReason.STOP_STRING
                     return True
 
+        if at_limit:
+            req.finish_reason = FinishReason.LENGTH
+            return True
         return False
 
     def tokenize(self, text: str) -> List[int]:
@@ -1034,7 +1086,7 @@ class AsyncLLMEngine:
                     if self.timing_enabled:
                         self._step_idle_wait_count += 1
                     self._step_wakeup.wait(timeout=0.003)
-                elif pending:
+                if pending:
                     if any(output.timing is not None for _, output in pending):
                         loop_submit_started_at_ns = time.monotonic_ns()
                         for _, output in pending:
@@ -1080,6 +1132,7 @@ class AsyncLLMEngine:
         # For server use
         request_data: Optional[dict] = None,
         request_timing: Optional[RequestTiming] = None,
+        chat_template_kwargs: Optional[dict] = None,
     ) -> InferenceRequest:
         """Add a request to the engine.
 
@@ -1134,7 +1187,9 @@ class AsyncLLMEngine:
             ), "apply_chat_template needs to be true for multi-role conversation"
 
             prompt = self.engine.apply_chat_template(
-                messages, add_generation_prompt=add_generation_prompt
+                messages,
+                add_generation_prompt=add_generation_prompt,
+                chat_template_kwargs=chat_template_kwargs,
             )
 
             mm_inputs = resolve_multimodal_inputs(messages)
@@ -1218,6 +1273,7 @@ class AsyncLLMEngine:
             request_id=request_id,
             request_data=request_data,
             request_timing=request_timing,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
         )
 
     async def stream_request(

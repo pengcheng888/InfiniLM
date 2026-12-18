@@ -10,7 +10,18 @@ from typing import List, Optional
 import janus
 
 from infinilm.llm.cache_manager import BlockManager, MambaCacheManager
-from infinilm.llm.request import InferenceRequest, RequestStatus
+from infinilm.llm.request import (
+    FinishReason,
+    InferenceRequest,
+    RequestStatus,
+    TokenOutput,
+)
+from infinilm.llm.relay import (
+    get_handoff,
+    get_pd_relay_config,
+    is_terminal_handoff,
+    pop_handoff,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +56,14 @@ class SchedulerOutput:
         scheduled_requests: List[InferenceRequest],
         is_prefill: bool = False,
         speculative_cache_ops: Optional[SpeculativeCacheOps] = None,
+        is_extend: bool = False,
     ):
         self.scheduled_requests = scheduled_requests
         self.num_requests = len(scheduled_requests)
         self.is_prefill = is_prefill
+        # Relay extend batch: prefill-shaped forward whose inputs are the
+        # handoff token IDs at positions N..N+K-1.
+        self.is_extend = is_extend
         self.speculative_cache_ops = speculative_cache_ops
         self.kv_connector_metadata = None
 
@@ -94,6 +109,14 @@ class Scheduler:
         self.pending_free_blocks: dict[str, list[int]] = {}
         self.pending_kv_decode_blocks: int = 0
         self.remote_kv_requests: dict[str, InferenceRequest] = {}
+        # Opportunistic relay state.
+        self.relay_config = get_pd_relay_config()
+        self.relay_active_requests: dict[str, InferenceRequest] = {}
+        self.extend_ready: dict[str, InferenceRequest] = {}
+        self._last_was_extend = False
+        # Relay finish frames produced by the scheduler thread; drained into
+        # the engine's ordered pending channel after each step (review P1-2).
+        self.relay_seal_pending: list = []
         self._pending_timing_events: list[dict] = []
 
         self.cache_manager = BlockManager(num_blocks=num_blocks, block_size=block_size)
@@ -148,6 +171,67 @@ class Scheduler:
             > self.max_num_batched_tokens
         )
 
+    def _seal_relay(self, req: InferenceRequest, reason: str) -> None:
+        """Commit the current prefix once. Keep any in-flight KV blocks pinned."""
+        req.finish_reason = FinishReason.LENGTH
+        req.relay_stop_reason = reason
+        if req._output_queue is not None:
+            final = TokenOutput(
+                request_id=req.request_id,
+                token_id=-1,
+                # A possible stop-string prefix belongs to D until resolved.
+                token_text="",
+                finished=True,
+                finish_reason=req.finish_reason,
+                generated_text=req.generated_text,
+            )
+            self.relay_seal_pending.append(
+                (req.output_queue.async_q, final)
+            )
+        req.mark_finished(req.finish_reason)
+        self.complete_requests([req])
+
+    def _yield_relay_to_prefill(self) -> bool:
+        """Called between forwards, before admitting another P prefill.
+
+        Drain only existing producer requests. A connector-only step sends
+        their ordered final frames before a potentially long prefill starts.
+        """
+        if not (
+            self.relay_config.enable
+            and self.relay_active_requests
+            and not self.waiting_queue.sync_q.empty()
+        ):
+            return False
+        running = self.running_queue.sync_q
+        sealed = False
+        for _ in range(running.qsize()):
+            req = running.get_nowait()
+            if req.request_id not in self.relay_active_requests:
+                running.put(req)
+                continue
+            if req.is_finished() or req.is_aborted():
+                if not req.is_finished():
+                    req.mark_canceled()
+                self.complete_requests([req])
+                continue
+            if req.relay_write_failed:
+                self._fail_relay_request(req, FinishReason.ERROR)
+                sealed = True
+                continue
+            reason = "write_done" if req.relay_write_done else "yield_prefill"
+            self._seal_relay(req, reason)
+            sealed = True
+        return sealed
+
+    def _connector_step(self) -> SchedulerOutput:
+        out = SchedulerOutput(
+            scheduled_requests=[], speculative_cache_ops=self.speculative_cache_ops
+        )
+        if self.connector is not None:
+            out.kv_connector_metadata = self.connector.build_connector_meta()
+        return out
+
     def schedule(self) -> Optional[SchedulerOutput]:
         """Schedule and return batch of requests to execute."""
         deferred_requests = []
@@ -155,6 +239,9 @@ class Scheduler:
         is_prefill = False
         current_num_batched_tokens = 0
         current_prefill_extra_blocks = 0
+
+        if self._yield_relay_to_prefill():
+            return self._connector_step()
 
         # Process Waiting queue (prefill phase)
         while (
@@ -169,6 +256,17 @@ class Scheduler:
             if req.is_finished():
                 self.complete_requests([req])
                 continue
+
+            # Skip-sampling is a batch-wide decision on P. Never mix a
+            # producer that must sample T1 with producers that must not.
+            if self.relay_config.enable and scheduled_requests:
+                first = scheduled_requests[0].kv_transfer_params or {}
+                current = req.kv_transfer_params or {}
+                if (first.get("do_remote_decode") or current.get("do_remote_decode")) and (
+                    bool(first.get("pd_relay")) != bool(current.get("pd_relay"))
+                ):
+                    deferred_requests.append(req)
+                    break
 
             if req.num_computed_tokens == 0:
                 if self.has_mamba_cache:
@@ -201,9 +299,15 @@ class Scheduler:
                 available_cached_tokens = (
                     num_local_computed_tokens + num_external_computed_tokens
                 )
+                _kv_params = req.kv_transfer_params or {}
+                _relay_recv = (
+                    self.relay_config.enable
+                    and _kv_params.get("pd_relay")
+                    and _kv_params.get("do_remote_prefill")
+                )
                 num_computed_tokens = min(
                     available_cached_tokens,
-                    max(req.get_prompt_length() - 1, 0),
+                    max(req.get_prompt_length() - (0 if _relay_recv else 1), 0),
                 )
                 num_new_tokens = req.get_prompt_length() - num_computed_tokens
 
@@ -309,6 +413,12 @@ class Scheduler:
             current_num_batched_tokens += num_tokens_this_step
 
             req.status = RequestStatus.RUNNING
+            if (
+                self.relay_config.enable
+                and (req.kv_transfer_params or {}).get("pd_relay")
+                and (req.kv_transfer_params or {}).get("do_remote_decode")
+            ):
+                self.relay_active_requests[req.request_id] = req
 
         if deferred_requests:
             for req in deferred_requests:
@@ -327,6 +437,28 @@ class Scheduler:
                 scheduler_output.kv_connector_metadata = meta
             return scheduler_output
 
+        # Relay extend phase. Alternation applies only when both extend and
+        # decode have runnable work; when the decode queue is empty, extend
+        # runs every step so promotion can never starve (review P0-2).
+        if self.extend_ready:
+            for stale in list(self.extend_ready.values()):
+                if stale.is_finished():
+                    self.extend_ready.pop(stale.request_id, None)
+                    self.complete_requests([stale])
+            if self.extend_ready:
+                has_decode_work = not self.running_queue.sync_q.empty()
+                if self.extend_ready and (
+                    not has_decode_work or not self._last_was_extend
+                ):
+                    extend_output = self._build_extend_batch()
+                    if extend_output is not None:
+                        self._last_was_extend = True
+                        if self.connector is not None:
+                            extend_output.kv_connector_metadata = (
+                                self.connector.build_connector_meta()
+                            )
+                        return extend_output
+
         # Process Running queue (decode phase)
         while len(scheduled_requests) < self.max_batch_size:
             try:
@@ -336,6 +468,12 @@ class Scheduler:
             # Skip requests that were already finished (e.g., timed out/canceled while running)
             if req.is_finished():
                 self.complete_requests([req])
+                continue
+            if req.relay_write_failed:
+                self._fail_relay_request(req, FinishReason.ERROR)
+                continue
+            if req.relay_write_done:
+                self._seal_relay(req, "write_done")
                 continue
 
             # Decode phase: allocate slot for newly generated token
@@ -355,7 +493,49 @@ class Scheduler:
                 if req.is_finished():
                     self.complete_requests([req])
                     continue
+                if (
+                    self.relay_config.enable
+                    and (req.kv_transfer_params or {}).get("pd_relay")
+                ):
+                    handoff = get_handoff(req_id)
+                    if handoff is not None:
+                        params = req.kv_transfer_params
+                        limit = req.sampling_params.max_tokens
+                        # The local sampling budget is authoritative, even if
+                        # an older proxy did not know the backend default.
+                        terminal = is_terminal_handoff(
+                            handoff["reason"], handoff["k"], limit
+                        )
+                        if (
+                            handoff["transfer_id"] != params.get("transfer_id")
+                            or (
+                                handoff["prompt_len"] != req.get_prompt_length()
+                                and handoff["reason"] not in ("error", "timeout", "canceled")
+                            )
+                            or handoff["k"] > self.relay_config.max_tokens
+                            or (limit is not None and handoff["k"] > limit)
+                            or (handoff["terminal"] and not terminal)
+                        ):
+                            logger.error("relay: invalid handoff binding for %s", req_id)
+                            self._fail_relay_request(req, FinishReason.ERROR)
+                            continue
+                        if terminal:
+                            # complete_requests owns remote receive accounting.
+                            # It can see a completion already consumed by this
+                            # scheduler, or pin the blocks until it arrives.
+                            self._finish_relay_terminal(req, handoff)
+                            continue
                 if req_id in self.failed_receiving_kv_req_ids:
+                    if (
+                        self.relay_config.enable
+                        and (req.kv_transfer_params or {}).get("pd_relay")
+                    ):
+                        # Relay requests must not silently restart generation:
+                        # the user already saw the producer's partial output.
+                        pop_handoff(req_id)
+                        self.update_waiting_for_remote_kv(req)
+                        self._fail_relay_request(req, FinishReason.ERROR)
+                        continue
                     logger.warning(
                         f"Request {req_id[:8]}... failed receiving KV, re-queuing for prefill."
                     )
@@ -363,6 +543,17 @@ class Scheduler:
                     req.status = RequestStatus.WAITING
                     self.waiting_queue.sync_q.put(req)
                 elif req_id in self.finished_receiving_kv_req_ids:
+                    _kv_params = req.kv_transfer_params or {}
+                    if self.relay_config.enable and _kv_params.get("pd_relay"):
+                        # The snapshot above was validated against this request.
+                        if handoff is None:
+                            # Dual condition: KV ready, handoff IDs not yet
+                            # arrived. Keep waiting; recheck next schedule().
+                            continue
+                        pop_handoff(req_id)
+                        self.update_waiting_for_remote_kv(req)
+                        self._prepare_relay_extend(req, handoff)
+                        continue
                     if len(scheduled_requests) < self.max_batch_size:
                         logger.info(
                             f"Request {req_id[:8]}... finished receiving KV, scheduling for decode."
@@ -375,6 +566,7 @@ class Scheduler:
 
         # Return decode batch if any running requests were scheduled
         if scheduled_requests:
+            self._last_was_extend = False
             is_prefill = False
             scheduler_output = SchedulerOutput(
                 scheduled_requests=scheduled_requests,
@@ -388,13 +580,7 @@ class Scheduler:
             return scheduler_output
 
         if self.connector is not None:
-            scheduler_output = SchedulerOutput(
-                scheduled_requests=[],
-                speculative_cache_ops=self.speculative_cache_ops,
-            )
-            meta = self.connector.build_connector_meta()
-            scheduler_output.kv_connector_metadata = meta
-            return scheduler_output
+            return self._connector_step()
 
         return None
 
@@ -423,6 +609,197 @@ class Scheduler:
             request.num_local_cached_tokens = request.num_computed_tokens
         self.finished_receiving_kv_req_ids.discard(request.request_id)
 
+    def maybe_publish_relay_prompt_kv(self, request: InferenceRequest) -> None:
+        """Relay: publish the read-only prompt KV snapshot right after prefill.
+
+        Called from LLMEngine.step() once a prefill batch has completed so the
+        async Mooncake write overlaps with the producer's relay decode steps.
+        Snapshot the block IDs covering the prompt, including a partial
+        final block. This does not copy the underlying KV storage.
+        """
+        if not self.relay_config.enable or self.connector is None:
+            return
+        params = request.kv_transfer_params or {}
+        if not (params.get("pd_relay") and params.get("do_remote_decode")):
+            return
+        if params.get("relay_kv_published"):
+            return
+        if request.is_finished():
+            return
+        prompt_len = request.get_prompt_length()
+        num_prompt_blocks = (prompt_len + self.block_size - 1) // self.block_size
+        block_ids = list(request.block_table[:num_prompt_blocks])
+        if len(block_ids) < num_prompt_blocks:
+            logger.warning(
+                "relay: incomplete prompt blocks for %s, skipping early publication",
+                request.request_id,
+            )
+            return
+        params["relay_kv_published"] = True
+        self.connector.publish_prompt_blocks(request, block_ids)
+        logger.info(
+            "relay: published %d prompt KV blocks for %s (N=%d)",
+            num_prompt_blocks,
+            request.request_id,
+            prompt_len,
+        )
+
+    def _prepare_relay_extend(self, request: InferenceRequest, handoff: dict) -> None:
+        """Import handoff IDs and prepare the request for an extend batch."""
+        ids = list(handoff.get("token_ids") or [])
+        k = len(ids)
+        if k < 1:
+            logger.error(
+                "relay: empty handoff for %s, failing request", request.request_id
+            )
+            self._fail_relay_request(request, FinishReason.ERROR)
+            return
+        for token_id in ids:
+            request.append_generated_token_id(token_id)
+        # Carry an incomplete UTF-8 sequence and a possible stop-string
+        # prefix across the boundary. Do not replay text already emitted by P.
+        request._token_decode_offset = handoff["decoded_tokens"]
+        request.generated_text = handoff["pending_text"]
+        request._text_output_offset = 0
+        request.relay_extend_ids = ids
+        n = request.get_prompt_length()
+        try:
+            request.block_table, slots = self.cache_manager.append_slots(
+                request.block_table, n + 1, k
+            )
+        except (ValueError, RuntimeError) as exc:
+            logger.error(
+                "relay: extend slot allocation failed for %s: %s",
+                request.request_id,
+                exc,
+            )
+            self._fail_relay_request(request, FinishReason.ERROR)
+            return
+        request.slot_mapping = slots
+        request.num_blocks = len(request.block_table)
+        request.num_local_cached_tokens = n
+        self.extend_ready[request.request_id] = request
+        logger.info(
+            "relay: extend ready %s K=%d N=%d",
+            request.request_id,
+            k,
+            n,
+        )
+
+    def _finish_relay_terminal(self, request: InferenceRequest, handoff: dict) -> None:
+        """Terminal handoff: the producer ended the request naturally."""
+        reason = handoff.get("reason")
+        if reason == "eos_token":
+            finish = FinishReason.EOS_TOKEN
+        elif reason in ("stop_string", "stop"):
+            finish = FinishReason.STOP_STRING
+        elif reason in ("error", "timeout", "canceled"):
+            self._fail_relay_request(request, FinishReason.ERROR)
+            return
+        else:
+            finish = FinishReason.LENGTH
+        request.finish_reason = finish
+        if request._output_queue is not None:
+            final = TokenOutput(
+                request_id=request.request_id,
+                token_id=-1,
+                token_text="",
+                finished=True,
+                finish_reason=finish,
+                generated_text="",
+            )
+            self.relay_seal_pending.append(
+                (request.output_queue.async_q, final)
+            )
+        request.mark_finished(finish)
+        self.complete_requests([request])
+        if logger.isEnabledFor(logging.INFO):
+            logger.info(
+                "relay: terminal cleanup %s pending=%s remote=%d reserved=%d",
+                request.request_id, request.request_id in self.pending_free_blocks,
+                len(self.remote_kv_requests), self.pending_kv_decode_blocks,
+            )
+        logger.info(
+            "relay: terminal handoff %s reason=%s",
+            request.request_id,
+            reason,
+        )
+
+    def _fail_relay_request(self, request: InferenceRequest, reason: FinishReason) -> None:
+        """Explicit relay failure: never silently restart generation."""
+        request.finish_reason = reason
+        if request._output_queue is not None:
+            final = TokenOutput(
+                request_id=request.request_id,
+                token_id=-1,
+                token_text="",
+                finished=True,
+                finish_reason=reason,
+                generated_text="",
+            )
+            self.relay_seal_pending.append(
+                (request.output_queue.async_q, final)
+            )
+        request.mark_failed(reason)
+        self.complete_requests([request])
+
+    def drain_relay_seal_pending(self) -> list:
+        """Return scheduler-produced relay finish frames (ordered channel)."""
+        sealed = self.relay_seal_pending
+        self.relay_seal_pending = []
+        return sealed
+
+    def _build_extend_batch(self) -> Optional[SchedulerOutput]:
+        """Form a relay extend batch.
+
+        Soft policy: at most 4 requests / 128 new tokens, further capped by
+        the engine's max_batch_size and max_num_batched_tokens (review P1-7).
+        A single request may exceed the soft token budget but never the hard
+        engine limit, so promotion cannot stall behind its own budget.
+        """
+        max_requests = min(4, max(1, self.max_batch_size))
+        token_budget = min(128, self.max_num_batched_tokens)
+        chosen: List[InferenceRequest] = []
+        total_k = 0
+        for req in list(self.extend_ready.values()):
+            if req.is_finished():
+                self.extend_ready.pop(req.request_id, None)
+                self.complete_requests([req])
+                continue
+            k = len(req.relay_extend_ids or [])
+            if chosen and (
+                len(chosen) >= max_requests or total_k + k > token_budget
+            ):
+                break
+            if not chosen and k > self.max_num_batched_tokens:
+                logger.error(
+                    "relay: extend K=%d exceeds max_num_batched_tokens=%d "
+                    "for %s; failing request",
+                    k,
+                    self.max_num_batched_tokens,
+                    req.request_id,
+                )
+                self.extend_ready.pop(req.request_id, None)
+                self._fail_relay_request(req, FinishReason.ERROR)
+                continue
+            chosen.append(req)
+            total_k += k
+        if not chosen:
+            return None
+        for req in chosen:
+            self.extend_ready.pop(req.request_id, None)
+        logger.info(
+            "relay: scheduling extend batch of %d requests (total K=%d)",
+            len(chosen),
+            total_k,
+        )
+        return SchedulerOutput(
+            scheduled_requests=chosen,
+            is_prefill=True,
+            is_extend=True,
+            speculative_cache_ops=self.speculative_cache_ops,
+        )
+
     def complete_requests(self, requests: List[InferenceRequest]):
         """Handle completed requests and free their blocks."""
         for req in requests:
@@ -432,11 +809,21 @@ class Scheduler:
                 RequestStatus.FAILED,
                 RequestStatus.TIMEOUT,
             ]:
+                self.relay_active_requests.pop(req.request_id, None)
+                self.extend_ready.pop(req.request_id, None)
+                pop_handoff(req.request_id)
                 delay_free_blocks = False
                 if self.connector is not None:
                     delay_free_blocks, _ = self.connector.request_finished(
                         req, req.block_table, self.block_size
                     )
+                    if (
+                        delay_free_blocks
+                        and (req.kv_transfer_params or {}).get("relay_kv_published")
+                        and (req.relay_write_done or req.relay_write_failed)
+                    ):
+                        # The producer already consumed the final send result.
+                        delay_free_blocks = False
 
                 if req.request_id in self.remote_kv_requests:
                     self.pending_kv_decode_blocks -= (
@@ -510,6 +897,20 @@ class Scheduler:
         # hold prompt blocks but will also need decode blocks once promoted.
         total_required_blocks += self.pending_kv_decode_blocks
 
+        # Relay: extend-ready requests already hold their prompt and extend
+        # blocks but still need their remaining decode blocks. Count a
+        # conservative upper bound so new admissions cannot oversubscribe
+        # the pool (review P0-3).
+        for ready_req in self.extend_ready.values():
+            total_needed = (
+                ready_req.get_prompt_length()
+                + ready_req.sampling_params.max_tokens
+                + self.block_size - 1
+            ) // self.block_size
+            total_required_blocks += max(
+                0, total_needed - len(ready_req.block_table)
+            )
+
         # Include decode headroom for requests accepted earlier in this batch.
         total_required_blocks += current_prefill_extra_blocks
 
@@ -567,16 +968,31 @@ class Scheduler:
         if isinstance(timing_stats, dict):
             self._pending_timing_events.extend(timing_stats.values())
 
-        for req_id in finished_recving_req_ids:
+        # A failed receive is also a final receive. Handle either a
+        # combined completion snapshot or a failure-only notification.
+        for req_id in set(finished_recving_req_ids).union(failed_recving_req_ids):
             if req_id in self.pending_free_blocks:
                 # Aborted request: transfer complete, now safe to free blocks.
                 self.cache_manager.free_blocks(self.pending_free_blocks.pop(req_id))
+                logger.debug("KV receive drained after request completion: %s", req_id)
             elif req_id in self.remote_kv_requests:
                 # Active request: mark ready for promotion in schedule().
                 self.finished_receiving_kv_req_ids.add(req_id)
             # else: already processed or unknown, discard to avoid stale entries.
         for req_id in finished_sending_req_ids:
             self.cache_manager.free_blocks(self.pending_free_blocks.pop(req_id, []))
+            relay_req = self.relay_active_requests.get(req_id)
+            if relay_req is not None and not relay_req.is_finished():
+                # Prompt-KV write complete: stop the producer-side relay
+                # decode at the next step boundary.
+                relay_req.relay_write_done = True
+
+        for req_id in getattr(model_output.kv_connector_output, "failed_sending", None) or ():
+            self.cache_manager.free_blocks(self.pending_free_blocks.pop(req_id, []))
+            relay_req = self.relay_active_requests.get(req_id)
+            if relay_req is not None and not relay_req.is_finished():
+                relay_req.relay_write_failed = True
+            logger.error("KV send failed or expired for %s", req_id)
 
         invalid_set = set(invalid_block_ids)
         for req_id in failed_recving_req_ids:

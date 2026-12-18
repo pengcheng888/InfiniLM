@@ -100,6 +100,7 @@ class SendBlockMeta:
     sent: int = 0
     sending: int = 0
     kv_cache_send_ready_at_ns: int | None = None
+    send_failed: bool = False
 
 
 class MooncakeAgentMetadata(
@@ -237,6 +238,7 @@ class MooncakeConnectorWorker:
         if self.is_kv_producer:
             self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
             self.finished_sending_reqs: set[ReqId] = set()
+            self.failed_sending_reqs: set[ReqId] = set()
 
             self.reqs_need_send_timeout: list[TransferId] = []
 
@@ -536,127 +538,137 @@ class MooncakeConnectorWorker:
                 if wait_tasks
                 else MooncakeXferResponseStatus.FINISH
             )
+            # Claim the blocks without yielding to the expiry scan. Every
+            # claimed entry is balanced in finally, including preparation errors.
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            statuses: dict[ReqId, MooncakeXferReqStatus] = {}
             for task in done_tasks:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
-
-                if send_meta.transfer_id in self.reqs_need_send:
-                    # Mark it sending to avoid expiration.
+                statuses[d_req_id] = MooncakeXferReqStatus.XFER_FAIL
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     send_meta.sending += 1
+                    ready_reqs.append((d_req_id, send_meta))
+
+            cancel_requested = False
+            try:
+                for _, send_meta in ready_reqs:
                     if not send_meta.need_send:
                         self.resolve_need_send(send_meta, remote_tp_ranks)
-                    ready_reqs.append((d_req_id, send_meta))
-                else:
-                    # Otherwise (expired, very unlikely), just forget it.
-                    logger.warning(
-                        "Request %s expired before sending on P side.", d_req_id
-                    )
-
-                    raise RuntimeError(
-                        f"MooncakeConnectorWorker: Request {d_req_id} expired before sending on P side."
-                    )
-
-            (
-                src_ptrs,
-                dst_ptrs,
-                lengths,
-                mismatch_reqs_ids,
-                xfer_reqs_ids,
-                xfer_block_ids,
-            ) = await self._build_transfer_params(ready_reqs, meta)
-
-            if mismatch_reqs_ids:
-                response = MooncakeXferResponse(
-                    status=response_status,
-                    reqs_ids=mismatch_reqs_ids,
-                    reqs_statues=[MooncakeXferReqStatus.ADDR_MISMATCH]
-                    * len(mismatch_reqs_ids),
-                    msg="P num blocks less than D",
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
-
-                raise RuntimeError(
-                    f"MooncakeConnectorWorker: Address mismatch for requests {mismatch_reqs_ids}"
-                )
-
-            ret_value = 0
-            if len(xfer_reqs_ids) > 0 and src_ptrs:
-                remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                transfer_batch_id = ""
-                request_block_counts: Mapping[ReqId, int] = {}
-                request_send_ready_at_ns: Mapping[ReqId, int] = {}
-                if self._timing_enabled:
-                    with self._kv_transfer_stats_lock:
-                        self._kv_transfer_batch_sequence += 1
-                        transfer_batch_id = (
-                            "kv-send-"
-                            f"{os.getpid()}-{self._kv_transfer_batch_sequence}"
-                        )
-                    request_block_counts = {
-                        d_req_id: len(meta.req_blocks[d_req_id][1])
-                        for d_req_id in xfer_reqs_ids
-                    }
-                    request_send_ready_at_ns = {
-                        d_req_id: send_meta.kv_cache_send_ready_at_ns
-                        for d_req_id, send_meta in ready_reqs
-                        if send_meta.kv_cache_send_ready_at_ns is not None
-                    }
-
-                # wait until return value
-                kv_flag_addr = meta.kv_flag_addr
-                ret_value = await self.sender_loop.run_in_executor(
-                    self._sender_executor,
-                    self._send_blocks,
-                    remote_session,
+                (
                     src_ptrs,
                     dst_ptrs,
                     lengths,
+                    mismatch_reqs_ids,
                     xfer_reqs_ids,
                     xfer_block_ids,
-                    kv_flag_addr,
-                    transfer_batch_id,
-                    request_block_counts,
-                    request_send_ready_at_ns,
-                )
+                ) = await self._build_transfer_params(ready_reqs, meta)
+                # _build_transfer_params excludes mismatches from src/dst.
+                # Keep the valid entries of a mixed batch runnable.
+                for req_id in mismatch_reqs_ids:
+                    statuses[req_id] = MooncakeXferReqStatus.ADDR_MISMATCH
 
-            if ret_value != 0:
-                # happen error during mooncake transfer
-                xfer_failed_reqs_ids = []
-                for d_req_id, send_meta in ready_reqs:
+                if mismatch_reqs_ids and not set(mismatch_reqs_ids).isdisjoint(
+                    xfer_reqs_ids
+                ):
+                    raise ValueError("Rejected KV blocks cannot be part of a write")
+
+                ret_value = 0
+                if xfer_reqs_ids and src_ptrs:
+                    remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                    transfer_batch_id = ""
+                    request_block_counts: Mapping[ReqId, int] = {}
+                    request_send_ready_at_ns: Mapping[ReqId, int] = {}
+                    if self._timing_enabled:
+                        with self._kv_transfer_stats_lock:
+                            self._kv_transfer_batch_sequence += 1
+                            transfer_batch_id = (
+                                "kv-send-"
+                                f"{os.getpid()}-{self._kv_transfer_batch_sequence}"
+                            )
+                        request_block_counts = {
+                            d_req_id: len(meta.req_blocks[d_req_id][1])
+                            for d_req_id in xfer_reqs_ids
+                        }
+                        request_send_ready_at_ns = {
+                            d_req_id: send_meta.kv_cache_send_ready_at_ns
+                            for d_req_id, send_meta in ready_reqs
+                            if send_meta.kv_cache_send_ready_at_ns is not None
+                        }
+
+                    # Submit a synchronous write on the transfer executor.
+                    kv_flag_addr = meta.kv_flag_addr
+                    write = self.sender_loop.run_in_executor(
+                        self._sender_executor,
+                        self._send_blocks,
+                        remote_session,
+                        src_ptrs,
+                        dst_ptrs,
+                        lengths,
+                        xfer_reqs_ids,
+                        xfer_block_ids,
+                        kv_flag_addr,
+                        transfer_batch_id,
+                        request_block_counts,
+                        request_send_ready_at_ns,
+                    )
+                    # Cancelling an asyncio waiter does not stop a native write.
+                    # Retain ownership until the executor actually returns.
+                    while not write.done():
+                        try:
+                            await asyncio.shield(write)
+                        except asyncio.CancelledError:
+                            cancel_requested = True
+                    ret_value = write.result()
+
+                if ret_value == 0:
+                    for req_id in xfer_reqs_ids:
+                        statuses[req_id] = MooncakeXferReqStatus.SUCCESS
+                else:
+                    logger.error(
+                        "Mooncake write failed for %s: %s", xfer_reqs_ids, ret_value
+                    )
+            except Exception:
+                # A failed preparation or completed synchronous call leaves
+                # unconfirmed entries at XFER_FAIL. Notify D as well as P.
+                logger.exception("Mooncake batch failed for %s", list(statuses))
+            finally:
+                for req_id, send_meta in ready_reqs:
                     send_meta.sending -= 1
-                    xfer_failed_reqs_ids.append(d_req_id)
-
-                # not delete  send_meta object in self.reqs_need_send.
-                # wait until D
-
-                # Do best effort to transfer the remaining reqs.
-                response = MooncakeXferResponse(
-                    status=response_status,
-                    reqs_ids=xfer_failed_reqs_ids,
-                    reqs_statues=[MooncakeXferReqStatus.XFER_FAIL]
-                    * len(xfer_failed_reqs_ids),
-                    msg=f"Mooncake transfer engine returned {ret_value}",
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
-            else:
-                for d_req_id, send_meta in ready_reqs:
-                    # TODO: for heterogeneous TP (one P pairs to multiple D),
-                    # we need to check whether all headers are sent.
-                    # If not, we should set expire_time to normal and skip the below.
-                    send_meta.sending -= 1
-                    send_meta.sent += 1
-                    if send_meta.sent == send_meta.need_send:
-                        del self.reqs_need_send[send_meta.transfer_id]
+                    if statuses[req_id] == MooncakeXferReqStatus.SUCCESS:
+                        send_meta.sent += 1
+                    else:
+                        send_meta.send_failed = True
+                    if send_meta.sending:
+                        continue
+                    if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
+                        continue
+                    if getattr(send_meta, "send_failed", False):
+                        self.failed_sending_reqs.add(send_meta.p_req_id)
+                    elif send_meta.sent >= send_meta.need_send:
                         self.finished_sending_reqs.add(send_meta.p_req_id)
+                    else:
+                        continue
+                    del self.reqs_need_send[send_meta.transfer_id]
 
-                response = MooncakeXferResponse(
-                    status=response_status,
-                    reqs_ids=[d_req_id for d_req_id, _ in ready_reqs],
-                    reqs_statues=[MooncakeXferReqStatus.SUCCESS] * len(ready_reqs),
-                    msg="successfully",
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
+            # One status per requested ID. Never send FINISH and then ERROR.
+            response = MooncakeXferResponse(
+                status=response_status,
+                reqs_ids=list(statuses),
+                reqs_statues=list(statuses.values()),
+                msg=(
+                    "success"
+                    if all(
+                        s == MooncakeXferReqStatus.SUCCESS for s in statuses.values()
+                    )
+                    else "KV transfer failed"
+                ),
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            if cancel_requested:
+                for task in wait_tasks:
+                    task.cancel()
+                raise asyncio.CancelledError
 
     def resolve_need_send(self, send_meta: SendBlockMeta, remote_tp_ranks: list[int]):
         # Prepare for heterogeneous TP (one P pairs to multiple D)
@@ -695,9 +707,13 @@ class MooncakeConnectorWorker:
             local_block_ids = send_meta.local_block_ids
             # Partial prefix cache hit: just read uncomputed blocks.
             num_local_blocks = len(local_block_ids)
-            if num_local_blocks < num_remote_blocks:
+            if (
+                num_local_blocks < num_remote_blocks
+                or not local_base_addr
+                or len(local_base_addr) != len(remote_base_addr)
+            ):
                 logger.error(
-                    "req %s: local blocks(%d) less than remote blocks(%d)!",
+                    "req %s: incompatible KV layout or block counts (local=%d, remote=%d)",
                     d_req_id,
                     num_local_blocks,
                     num_remote_blocks,
@@ -944,45 +960,42 @@ class MooncakeConnectorWorker:
             self.finished_recving_reqs.update(finished_req_ids)
             self.xfer_failed_recving_reqs_ids.update(failed_req_ids)
 
-    async def fetch_finished_recving_reqs(self) -> set[ReqId]:
+    def _take_receiver_snapshot(self) -> tuple[set[ReqId], set[ReqId]]:
         with self._receiver_finished_lock:
-            finished_recving_reqs = self.finished_recving_reqs
+            finished = self.finished_recving_reqs
+            failed = self.xfer_failed_recving_reqs_ids
             self.finished_recving_reqs = set()
-            return finished_recving_reqs
-
-    async def fetch_xfer_failed_recving_reqs(self) -> set[ReqId]:
-        with self._receiver_finished_lock:
-            xfer_failed_recving_reqs_ids = self.xfer_failed_recving_reqs_ids
             self.xfer_failed_recving_reqs_ids = set()
-            return xfer_failed_recving_reqs_ids
+            return finished, failed
 
-    async def fetch_finished_sending_reqs(self) -> set[ReqId]:
+    async def _fetch_receiver_snapshot(self) -> tuple[set[ReqId], set[ReqId]]:
+        # Legacy polling still runs on the receiver loop. Never split the two
+        # sets across callbacks: a failure can arrive between them.
+        return self._take_receiver_snapshot()
+
+    async def fetch_finished_sending_reqs(self) -> tuple[set[ReqId], set[ReqId]]:
         finished_sending_reqs = self.finished_sending_reqs
         self.finished_sending_reqs = set()
 
         # Handle timeout to avoid stranding blocks on remote.
         now = time.perf_counter()
 
+        expired = []
         for transfer_id, send_meta in self.reqs_need_send.items():
             if (
                 send_meta.p_req_id
                 and send_meta.expire_time < now
                 and send_meta.sending == 0
             ):
-                logger.warning(
-                    "Request %s timed out after %d seconds without "
-                    "being sent. don't freeing its blocks on the producer side.",
-                    send_meta.p_req_id,
-                    480,
-                )
-
-                # reset time
-                send_meta.expire_time = time.perf_counter() + 480
-
-                # TODO: mv timeout reqs to finished_sending_reqs set
-                finished_sending_reqs.add(send_meta.p_req_id)
-
-        return finished_sending_reqs
+                expired.append(transfer_id)
+        for transfer_id in expired:
+            # Detach the mapping BEFORE releasing the blocks. Expiry is not
+            # a successful write and must never cause a write_done handoff.
+            send_meta = self.reqs_need_send.pop(transfer_id)
+            logger.error("Expired unsent KV transfer %s", transfer_id)
+            self.failed_sending_reqs.add(send_meta.p_req_id)
+        failed, self.failed_sending_reqs = self.failed_sending_reqs, set()
+        return finished_sending_reqs, failed
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
         """
@@ -993,35 +1006,24 @@ class MooncakeConnectorWorker:
         failed_recving_reqs: set[ReqId] = set()
         send_fut = None
 
-        recv_fut = None
-        failed_recv_fut = None
-        if (
-            self.is_kv_consumer
-            and self.get_finished_mode == MOONCAKE_GET_FINISHED_LEGACY_MODE
-        ):
-            recv_fut = asyncio.run_coroutine_threadsafe(
-                self.fetch_finished_recving_reqs(), self.receiver_loop
-            )
-            failed_recv_fut = asyncio.run_coroutine_threadsafe(
-                self.fetch_xfer_failed_recving_reqs(), self.receiver_loop
-            )
-        elif self.is_kv_consumer:
-            with self._receiver_finished_lock:
-                finished_recving_reqs = self.finished_recving_reqs
-                failed_recving_reqs = self.xfer_failed_recving_reqs_ids
-                self.finished_recving_reqs = set()
-                self.xfer_failed_recving_reqs_ids = set()
+        if self.is_kv_consumer:
+            if self.get_finished_mode == MOONCAKE_GET_FINISHED_LEGACY_MODE:
+                snapshot = asyncio.run_coroutine_threadsafe(
+                    self._fetch_receiver_snapshot(), self.receiver_loop
+                ).result()
+            else:
+                snapshot = self._take_receiver_snapshot()
+            finished_recving_reqs, failed_recving_reqs = snapshot
 
         if not self.is_kv_consumer:
             send_fut = asyncio.run_coroutine_threadsafe(
                 self.fetch_finished_sending_reqs(), self.sender_loop
             )
 
-        if recv_fut is not None:
-            finished_recving_reqs = recv_fut.result()
-        if failed_recv_fut is not None:
-            failed_recving_reqs = failed_recv_fut.result()
-        finished_sending_reqs = send_fut.result() if send_fut else set()
+        if send_fut is not None:
+            finished_sending_reqs, self.last_failed_sending = send_fut.result()
+        else:
+            finished_sending_reqs, self.last_failed_sending = set(), set()
 
         if finished_sending_reqs or finished_recving_reqs:
             logger.debug(
@@ -1054,115 +1056,89 @@ class MooncakeConnectorWorker:
         pull_metas: dict[ReqId, PullReqMeta],
     ):
         req_ids = set(pull_metas)
-        metadata = MooncakeXferMetadata(
-            remote_hostname=self.hostname,
-            remote_port=self.rpc_port,
-            remote_tp_size=self.tp_size,
-            remote_tp_rank=self.tp_rank,
-            req_blocks={
-                req_id: (pull_meta.transfer_id, pull_meta.local_block_ids)
-                for req_id, pull_meta in pull_metas.items()
-            },
-            kv_caches_base_addr=self.kv_caches_base_addr,
-            # MACA transport in Mooncake v0.3.14 only accepts GPU memory.
-            kv_flag_addr=[],
-        )
-
-        encoded_data = self._encoder.encode(metadata)
-        logger.debug(
-            "Size of encoded MooncakeXferMetadata: %d bytes", len(encoded_data)
-        )
-        logger.debug(
-            "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
-        )
-
-        # Send query for the request.
+        submit_attempted = False
+        remaining = set(req_ids)
         try:
+            metadata = MooncakeXferMetadata(
+                remote_hostname=self.hostname,
+                remote_port=self.rpc_port,
+                remote_tp_size=self.tp_size,
+                remote_tp_rank=self.tp_rank,
+                req_blocks={
+                    req_id: (pull_meta.transfer_id, pull_meta.local_block_ids)
+                    for req_id, pull_meta in pull_metas.items()
+                },
+                kv_caches_base_addr=self.kv_caches_base_addr,
+                # MACA transport in Mooncake v0.3.14 only accepts GPU memory.
+                kv_flag_addr=[],
+            )
+
+            encoded_data = self._encoder.encode(metadata)
+            logger.debug(
+                "Size of encoded MooncakeXferMetadata: %d bytes", len(encoded_data)
+            )
+            logger.debug(
+                "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
+            )
+
             with make_zmq_socket(
                 self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
             ) as sock:
                 # If something goes wrong, let P wait timeout first (in asyncio.wait()).
                 sock.setsockopt(zmq.RCVTIMEO, (480 + 60) * 1000)
+                submit_attempted = True
                 await sock.send(encoded_data)
 
-                response_list = []
-                while True:
-                    ret_msg = await sock.recv()
-                    response = self._xfer_resp_decoder.decode(ret_msg)
-                    response_list.append(response)
-
-                    # zmq exception happens
+                # Publish each confirmed subset independently. An error on
+                # a later response must not strand blocks already acknowledged.
+                while remaining:
+                    response = self._xfer_resp_decoder.decode(await sock.recv())
                     if response.status == MooncakeXferResponseStatus.ERROR:
-                        logger.error(
-                            "Error happens during transferring kvcache for %s: %s",
-                            req_ids,
-                            response.msg,
-                        )
-                        raise RuntimeError(
-                            f"MooncakeConnectorWorker: recv response is Error happens during transferring kvcache for {req_ids}: {response.msg}"
-                        )
-
-                    if response.status == MooncakeXferResponseStatus.FINISH:
-                        break
-
-                # process response list
-                processed_reqs_count = 0
-                success_block_ids = []
-                finished_recving_reqs = set()
-                failed_recving_reqs = set()
-                for response in response_list:
-                    (
-                        reqs_count,
-                        finished_reqs,
-                        failed_reqs,
-                        block_ids,
-                    ) = self.process_pulling_result(
+                        raise RuntimeError(f"Mooncake peer error: {response.msg}")
+                    ids = response.reqs_ids or []
+                    if (
+                        not ids
+                        or len(set(ids)) != len(ids)
+                        or not remaining.issuperset(ids)
+                    ):
+                        raise RuntimeError(f"Invalid Mooncake response IDs: {ids}")
+                    _, finished, failed, _ = self.process_pulling_result(
                         remote_engine_id, response, pull_metas
                     )
-                    processed_reqs_count += reqs_count
-                    success_block_ids.extend(block_ids)
-                    finished_recving_reqs.update(finished_reqs)
-                    failed_recving_reqs.update(failed_reqs)
+                    remaining.difference_update(ids)
+                    self._publish_receiver_finished_state(finished, failed)
+                    if self._timing_enabled:
+                        confirmed_ns = time.monotonic_ns()
+                        for req_id in finished:
+                            pull = pull_metas[req_id]
+                            self._record_kv_receive_stats(
+                                req_id,
+                                started_at_ns=pull.kv_cache_pull_started_at_ns
+                                or confirmed_ns,
+                                confirmed_at_ns=confirmed_ns,
+                                block_count=len(pull.local_block_ids),
+                                bytes_count=(
+                                    len(pull.local_block_ids)
+                                    * self.block_len
+                                    * len(self.kv_caches_base_addr)
+                                ),
+                                outcome="failed" if req_id in failed else "success",
+                            )
+                    if response.status == MooncakeXferResponseStatus.FINISH:
+                        if remaining:
+                            raise RuntimeError(f"Incomplete KV response: {remaining}")
+                        break
 
-                # TODO:check if all reqs are processed
-                assert processed_reqs_count == len(pull_metas), (
-                    "processed_reqs_count must be equal to the number of pull_metas"
+        except Exception:
+            if not submit_attempted:
+                # Encoding or socket setup failed. P cannot have this pull.
+                self._publish_receiver_finished_state(remaining, remaining)
+                logger.exception("KV pull preparation failed for %s", remaining)
+            else:
+                # A broken control channel is not proof the remote write ended.
+                logger.exception(
+                    "KV pull unconfirmed for %s, retaining targets", remaining
                 )
-
-                # MACA transport in Mooncake v0.3.14 only accepts GPU memory.
-                # await self._wait_for_kv_flags_ready(success_block_ids)
-
-                if self._timing_enabled:
-                    kv_cache_pull_confirmed_at_ns = time.monotonic_ns()
-                    failed_req_ids = set(failed_recving_reqs)
-                    for req_id in finished_recving_reqs:
-                        pull_meta = pull_metas[req_id]
-                        self._record_kv_receive_stats(
-                            req_id,
-                            started_at_ns=pull_meta.kv_cache_pull_started_at_ns
-                            or kv_cache_pull_confirmed_at_ns,
-                            confirmed_at_ns=kv_cache_pull_confirmed_at_ns,
-                            block_count=len(pull_meta.local_block_ids),
-                            bytes_count=(
-                                len(pull_meta.local_block_ids)
-                                * self.block_len
-                                * len(self.kv_caches_base_addr)
-                            ),
-                            outcome="failed"
-                            if req_id in failed_req_ids
-                            else "success",
-                        )
-                self._publish_receiver_finished_state(
-                    finished_recving_reqs,
-                    failed_recving_reqs,
-                )
-
-        except zmq.ContextTerminated:
-            logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
-            # TODO: handle this error
-        except Exception as e:
-            logger.error("MooncakeXferMetadata transfer failed for %s: %s", req_ids, e)
-            return
 
     def process_pulling_result(
         self,
@@ -1175,13 +1151,11 @@ class MooncakeConnectorWorker:
 
         reqs_count_of_response = len(response_reqs_ids)
 
-        assert reqs_count_of_response == len(response_reqs_statues), (
-            "response_reqs_ids and response_reqs_statues must have the same count"
-        )
+        if reqs_count_of_response != len(response_reqs_statues):
+            raise ValueError("Mooncake response ID and status counts differ")
 
         success_reqs_ids = []
         timeout_reqs_ids = []
-        addr_mismatch_reqs_ids = []
         xfer_failed_reqs_ids = []
         for req_id, status in zip(response_reqs_ids, response_reqs_statues):
             match status:
@@ -1189,9 +1163,10 @@ class MooncakeConnectorWorker:
                     success_reqs_ids.append(req_id)
                 case MooncakeXferReqStatus.TIMEOUT:
                     timeout_reqs_ids.append(req_id)
-                case MooncakeXferReqStatus.ADDR_MISMATCH:
-                    addr_mismatch_reqs_ids.append(req_id)
-                case MooncakeXferReqStatus.XFER_FAIL:
+                case (
+                    MooncakeXferReqStatus.ADDR_MISMATCH
+                    | MooncakeXferReqStatus.XFER_FAIL
+                ):
                     xfer_failed_reqs_ids.append(req_id)
                 case _:
                     raise ValueError(
@@ -1223,20 +1198,12 @@ class MooncakeConnectorWorker:
                 pull_meta.pull_tasks_count = 0
                 inner[req_id] = pull_meta
 
-        if len(addr_mismatch_reqs_ids) > 0:
-            raise RuntimeError(
-                f"MooncakeConnectorWorker: Address mismatch for requests {addr_mismatch_reqs_ids}"
-            )
-
         if len(xfer_failed_reqs_ids) > 0:
             logger.error(
                 "MooncakeConnectorWorker: pulling kv_caches for %s  failed: %s",
                 xfer_failed_reqs_ids,
                 response.msg,
             )
-            if self.get_finished_mode == MOONCAKE_GET_FINISHED_LEGACY_MODE:
-                with self._receiver_finished_lock:
-                    self.xfer_failed_recving_reqs_ids.update(xfer_failed_reqs_ids)
         finished_recving_reqs = set(success_reqs_ids) | set(xfer_failed_reqs_ids)
 
         return (
@@ -1289,7 +1256,13 @@ class MooncakeConnectorWorker:
         for pull_meta in pull_metas.values():
             pull_meta.pull_tasks_count = count
         for remote_tp_rank in remote_tp_ranks:
-            worker_addr = self._remote_agents[remote_engine_id][remote_tp_rank][0]
+            try:
+                worker_addr = self._remote_agents[remote_engine_id][remote_tp_rank][0]
+            except KeyError:
+                ids = set(pull_metas)
+                self._publish_receiver_finished_state(ids, ids)
+                logger.exception("Missing worker address for %s", remote_engine_id)
+                return
             asyncio.create_task(
                 self.receive_kv_from_single_worker(
                     remote_engine_id, worker_addr, pull_metas
@@ -1314,6 +1287,9 @@ class MooncakeConnectorWorker:
                 remote_engine_id,
                 remote_bootstrap_addr,
             )
+            # No pull was sent, so the targets are safe to reclaim.
+            ids = set(pull_metas)
+            self._publish_receiver_finished_state(ids, ids)
             return
 
         self.receive_kv(remote_engine_id, pull_metas)
@@ -1367,9 +1343,12 @@ class MooncakeConnectorWorker:
                         ready=asyncio.Event(),
                     )
         for transfer_id in metadata.reqs_not_processed:
-            send_meta = self.reqs_need_send.pop(transfer_id)
-            if send_meta:
+            send_meta = self.reqs_need_send.pop(transfer_id, None)
+            if send_meta is not None:
                 assert not send_meta.ready.is_set()
+                # Wake an existing pull waiter. The detached mapping is
+                # reported as failed, without attempting a write.
+                send_meta.ready.set()
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         if not self.is_kv_producer and metadata.reqs_to_recv:

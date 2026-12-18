@@ -141,6 +141,7 @@ class TokenOutput:
     finish_reason: Optional[FinishReason] = None
     generated_text: str = ""
     timing: Optional[TokenTiming] = None
+    relay_index: Optional[int] = None
 
 
 class InferenceRequest:
@@ -219,6 +220,16 @@ class InferenceRequest:
         self.kv_transfer_params: Optional[dict] = (
             None  # KV transfer parameters from the router
         )
+
+        # PD dynamic relay state (METAX_METAX_PD_RELAY_DESIGN_AND_TEST.md).
+        # Producer side: relay_write_done is set when the prompt-KV write has
+        # completed and the request must stop decoding at the next boundary.
+        # Decode side: relay_extend_ids are the handoff token IDs that the
+        # extend batch computes KV for at positions N..N+K-1.
+        self.relay_write_done: bool = False
+        self.relay_write_failed: bool = False
+        self.relay_stop_reason: Optional[str] = None
+        self.relay_extend_ids: Optional[List[int]] = None
 
         # For server use
         self.request_data: Optional[dict] = request_data
@@ -311,6 +322,19 @@ class InferenceRequest:
                 hash_block_tokens(self._hash_tail_token_ids, parent_hash)
             )
             self._hash_tail_token_ids.clear()
+
+    def take_pd_text(self, final: bool) -> str:
+        """Emit only text which cannot be part of an unfinished stop string."""
+        end = len(self.generated_text)
+        if not final and not self.sampling_params.ignore_eos:
+            for stop in self.sampling_params.stop or ():
+                for size in range(min(len(stop) - 1, len(self.generated_text)), 0, -1):
+                    if self.generated_text.endswith(stop[:size]):
+                        end = min(end, len(self.generated_text) - size)
+                        break
+        start = self._text_output_offset
+        self._text_output_offset = max(start, end)
+        return self.generated_text[start:end]
 
     def get_num_blocks_required(self, block_size: int) -> int:
         total_tokens = self.get_total_length()
